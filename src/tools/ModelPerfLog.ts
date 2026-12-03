@@ -19,6 +19,9 @@ export type ModelPerfEntry = {
   durationMs: number;
   promptChars: number;
   responseChars: number;
+  /** A routable call's kind (TaskRouter), and why it went where it did. */
+  task?: string;
+  route?: string;
 };
 
 export const ModelPerfLog = {

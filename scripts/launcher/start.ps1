@@ -41,6 +41,18 @@ function Write-LauncherLog($text) {
     $lines = Get-Content $launcherLog -ErrorAction SilentlyContinue
     if ($lines.Count -gt 500) { $lines | Select-Object -Last 500 | Set-Content $launcherLog -Encoding ascii -ErrorAction SilentlyContinue }
 }
+
+# One launcher at a time. Each one watches only the builder it started, and restarting it stops every builder
+# process: on 23 Nov three launchers (started at 18:04, 20:10 and 20:29) took turns killing each other's builders
+# ("Builder exited; restarting", restart 6) and interrupted a build. A second launcher now leaves. The mutex goes
+# with the process, so a launcher that was killed (the Host Manager's stop) does not block the next one.
+. (Join-Path $PSScriptRoot "single-instance.ps1")
+$launcherMutex = Enter-SingleInstance "AgentBuilderLauncher"
+if (-not $launcherMutex) {
+    Write-LauncherLog "Another launcher is already running; this one leaves it to that one"
+    if (-not $Quiet) { Write-Host "Agent Builder's launcher is already running." -ForegroundColor Yellow }
+    exit 0
+}
 # Each start appends to its log; past 5 MB keep one previous file instead of growing for ever.
 function Limit-Log($path) {
     $item = Get-Item $path -ErrorAction SilentlyContinue
@@ -717,4 +729,7 @@ try {
         Remove-Item $pidFile -ErrorAction SilentlyContinue
         if (-not $Quiet) { Write-Host "  Stopped." -ForegroundColor Gray }
     }
+    # Last, once everything is stopped, so a new launcher cannot start while this one is still stopping.
+    # (A launcher that is killed never gets here; Windows releases its mutex as abandoned and the next one takes it.)
+    Exit-SingleInstance $launcherMutex
 }

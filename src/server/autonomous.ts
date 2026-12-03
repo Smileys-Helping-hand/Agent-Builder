@@ -34,6 +34,8 @@ import { AppDeconstructor } from "../orchestrator/AppDeconstructor.js";
 import { GameEvolutionStudio } from "../orchestrator/GameEvolutionStudio.js";
 import { UnityLevelStudio, type UnityTarget } from "../media/UnityLevelStudio.js";
 import { DbKit, dangerousKey, isPlatform } from "../database/DbKit.js";
+import { GameDirector } from "../game/GameDirector.js";
+import { Playtest } from "../game/Playtest.js";
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const run = promisify(execFile);
@@ -148,6 +150,23 @@ const wireJarvisReporting = (): void => {
       metadata: { buildId: record.buildId, orderId: record.orderId }
     });
   });
+};
+
+/**
+ * What a staged game must pass before it goes live: QA in a real browser (loads, no script errors, draws) and, when
+ * the project ships a playtest.json, its playtest. Exported for tests.
+ */
+export const promotionGate = async (stagedDir: string | null): Promise<{ passed: boolean; reason: string; playtested: boolean }> => {
+  if (!stagedDir || !fs.existsSync(stagedDir)) return { passed: true, reason: "no staged build to check (nothing will be promoted)", playtested: false };
+  const built = ["dist", "build", "out", "."].map((d) => path.join(stagedDir, d)).find((d) => fs.existsSync(path.join(d, "index.html")));
+  if (!built) return { passed: false, reason: "the staged version has no built index.html to check", playtested: false };
+  const qa = await GameDirector.qa(built).catch((error: Error) => ({ passed: false, errors: [error.message], drew: false, screenshot: null, at: "" }));
+  if (!qa.passed) return { passed: false, reason: `it failed QA: ${qa.errors.slice(0, 3).join("; ") || "it did not draw"}`, playtested: false };
+  const scenario = Playtest.scenarioOf(stagedDir);
+  if (!scenario) return { passed: true, reason: "QA passed (no playtest.json: not shown to play)", playtested: false };
+  const played = await Playtest.run(built, scenario).catch((error: Error) => ({ passed: false, steps: [], errors: [error.message], frozen: false, screenshots: [], durationMs: 0 }));
+  const failed = played.steps.find((step) => !step.passed);
+  return played.passed ? { passed: true, reason: "QA and playtest passed", playtested: true } : { passed: false, reason: `its playtest failed${failed ? ` at "${failed.label}"` : ""}${played.frozen ? " (frozen)" : ""}${played.errors.length ? `: ${played.errors[0]}` : ""}`, playtested: true };
 };
 
 export const registerAutonomousRoutes = (app: Express) => {
@@ -524,10 +543,13 @@ export const registerAutonomousRoutes = (app: Express) => {
    * Game Studio: Promote staged evolution to live on SaveState.
    * POST /api/autonomous/games/promote  Body: { gameId }
    */
-  app.post("/api/autonomous/games/promote", authenticateAgent("execute"), (req: Request, res: Response) => {
+  app.post("/api/autonomous/games/promote", authenticateAgent("execute"), async (req: Request, res: Response) => {
     try {
       const gameId = typeof req.body?.gameId === "string" ? req.body.gameId.trim() : "";
       if (!gameId) return res.status(400).json({ error: "Provide gameId to promote." });
+      // A staged version goes live only when it loads, draws and (when the game ships a playtest) plays.
+      const gate = await promotionGate(GameEvolutionStudio.getGameBranch(gameId)?.stagedOutputDir ?? null);
+      if (!gate.passed) return res.status(409).json({ success: false, error: `Not promoted: ${gate.reason}`, qa: gate });
       const result = GameEvolutionStudio.promoteStagedToLive(gameId);
       res.json(result);
     } catch (error) {

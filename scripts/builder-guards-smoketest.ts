@@ -1180,4 +1180,23 @@ assert.match(artPrompts({ name: "b", subject: "a barracks", kind: "sprite" }, ""
 const backgroundFlow = artWorkflow({ name: "sky", subject: "a sky", kind: "background" }, "", 1, "p") as Record<string, { class_type: string }>;
 assert.ok(!Object.values(backgroundFlow).some((node) => node.class_type === "RemoveBackground"), "backgrounds keep their background");
 
+// A model's package.json is a wish list: NexusOS's (45 dependencies and its scripts) was rewritten to two packages.
+{
+  const nexus = JSON.stringify({ name: "nextn", scripts: { build: "next build", typecheck: "tsc --noEmit" }, dependencies: { next: "15.5.9", react: "^19.2.1", "@prisma/client": "^5.17.0" }, devDependencies: { typescript: "^5", "@types/react": "^19" } }, null, 2);
+  const gutted = JSON.stringify({ dependencies: { "react-toastify": "^9.1.3", "lucide-react": "^0.260.0", react: "^18.2.0" } });
+  const merged = CodeGuard.mergeManifest(nexus, gutted);
+  assert.ok(merged, "a new dependency is added");
+  const after = JSON.parse(merged!.merged);
+  assert.deepEqual(merged!.added.sort(), ["lucide-react", "react-toastify"]);
+  assert.equal(after.dependencies.next, "15.5.9", "nothing the project lists is removed");
+  assert.equal(after.dependencies.react, "^19.2.1", "no version is changed (the model asked for react 18)");
+  assert.equal(after.scripts.typecheck, "tsc --noEmit", "the scripts stay");
+  assert.equal(after.devDependencies["@types/react"], "^19");
+  assert.equal(CodeGuard.mergeManifest(nexus, JSON.stringify({ dependencies: { next: "13.4.12" } })), null, "nothing to add: the file stays as it is");
+  assert.equal(CodeGuard.mergeManifest(nexus, "not json"), null);
+  const native = CodeGuard.mergeManifest(nexus, JSON.stringify({ dependencies: { canvas: "^2" } }), new Set(["canvas"]));
+  assert.deepEqual(native?.refused, ["canvas"]);
+  assert.deepEqual(native?.added, []);
+}
+
 console.log("builder guards: all checks passed");

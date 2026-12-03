@@ -2921,6 +2921,21 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
       }
     }
 
+    // Any existing project's package.json, not only a template's (below): a model may add dependencies, and what the
+    // project already lists, its versions and its scripts stay. Two repairs on NexusOS (11 November) rewrote it from
+    // 45 dependencies and its scripts down to two packages, and no typecheck could pass after that.
+    if (this.config.workingDir && !fs.existsSync(path.join(this.workspace.root, "template.json"))) {
+      for (const key of Object.keys(files)) {
+        if (key.replace(/\\/g, "/").replace(/^\.\//, "") !== "package.json" || !fs.existsSync(path.join(this.workspace.root, "package.json"))) continue;
+        const merged = this.mergePackageJson(files[key]);
+        if (merged) files[key] = merged;
+        else {
+          delete files[key];
+          this.think(this.currentIteration, "decision", "Kept the project's package.json", "The new version added nothing and would have removed or changed what the project depends on, so the working one stays.", ["package.json"]);
+        }
+      }
+    }
+
     if (!this.config.workingDir || !fs.existsSync(path.join(this.workspace.root, "template.json"))) return files;
 
     // A template's content module must keep its shape: the pages read it by name.
@@ -2978,41 +2993,27 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
   }
 
   /**
-   * The template's package.json with any new dependencies the model asked for
+   * The project's package.json (a template's or an existing project's) with any new dependencies the model asked for
    * added — and nothing else changed. Null when there is nothing to add.
    */
   private mergePackageJson(proposed: string): string | null {
-    const file = path.join(this.workspace.root, "package.json");
-    let current: Record<string, any>;
-    let wanted: Record<string, any>;
+    let current: string;
     try {
-      current = JSON.parse(fs.readFileSync(file, "utf8"));
-      wanted = JSON.parse(proposed);
+      current = fs.readFileSync(path.join(this.workspace.root, "package.json"), "utf8");
     } catch {
       return null;
     }
-    let added = 0;
-    const refused: string[] = [];
-    for (const field of ["dependencies", "devDependencies"] as const) {
-      for (const [name, version] of Object.entries((wanted[field] ?? {}) as Record<string, string>)) {
-        const present = current.dependencies?.[name] ?? current.devDependencies?.[name];
-        if (present || typeof version !== "string") continue;
-        // Compiled, server-side packages: they rarely install on Windows and a
-        // browser app cannot use them anyway (the canvas element needs no package).
-        if (NATIVE_PACKAGES.has(name)) {
-          refused.push(name);
-          continue;
-        }
-        current[field] = { ...(current[field] ?? {}), [name]: version };
-        added += 1;
-      }
+    // A template is a browser app: compiled, server-side packages rarely install on Windows and it cannot use them
+    // anyway (the canvas element needs no package). An existing project may have a server that does.
+    const template = fs.existsSync(path.join(this.workspace.root, "template.json"));
+    const result = CodeGuard.mergeManifest(current, proposed, template ? NATIVE_PACKAGES : new Set());
+    if (!result) return null;
+    if (result.refused.length) {
+      this.think(this.currentIteration, "decision", `Left out ${result.refused.join(", ")}`, "Native server packages do not install on this PC and a browser app cannot use them; use the browser's own APIs instead.");
     }
-    if (refused.length) {
-      this.think(this.currentIteration, "decision", `Left out ${refused.join(", ")}`, "Native server packages do not install on this PC and a browser app cannot use them; use the browser's own APIs instead.");
-    }
-    if (added === 0) return null;
-    this.think(this.currentIteration, "decision", `Added ${added} dependenc${added === 1 ? "y" : "ies"} to the template's package.json`, "");
-    return `${JSON.stringify(current, null, 2)}\n`;
+    if (result.added.length === 0) return null;
+    this.think(this.currentIteration, "decision", `Added ${result.added.length} dependenc${result.added.length === 1 ? "y" : "ies"} to the ${template ? "template's" : "project's"} package.json`, result.added.join(", "));
+    return result.merged;
   }
 
   // Research findings for this build, looked up once: the request does not
@@ -3082,6 +3083,13 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
     if (fromOurTemplate) {
       const runs = await Verifier.runsCheck(this.workspace.root, verifyStarted).catch(() => null);
       if (runs) report = Verifier.withCheck(report, runs);
+      // Then how it looks, at a desk and on a phone: the findings go to the repair pass like any failing check.
+      // The screenshots are kept beside the build's records, not in the project (whose every file is committed).
+      if (runs?.passed) {
+        const shots = path.resolve("data", "visual-checks", path.basename(this.workspace.root), `pass-${iteration}`);
+        const looks = await Verifier.looksCheck(this.workspace.root, verifyStarted, shots).catch(() => null);
+        if (looks) report = Verifier.withCheck(report, looks);
+      }
     }
     const typeFixes = Verifier.typeFixes.get(this.workspace.root) ?? [];
     if (typeFixes.length > 0) {

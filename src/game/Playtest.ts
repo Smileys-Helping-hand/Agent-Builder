@@ -12,7 +12,7 @@
  *
  * Scenario steps:
  *   { "label": "...", "press": "Enter" }                    one key down and up
- *   { "label": "...", "hold": "ArrowRight", "ms": 1200 }    a key held
+ *   { "label": "...", "hold": "ArrowRight", "ms": 1200 }    a key held ("ArrowUp+ArrowLeft": several, together)
  *   { "label": "...", "holdUntil": "ArrowRight", "until": "v.player.x >= 330", "timeoutMs": 4000 }
  *   { "label": "...", "wait": 500 }
  *   { "label": "...", "waitFor": "v.scene === 'play'", "timeoutMs": 8000 }
@@ -76,7 +76,7 @@ const KEYS: Record<string, { code: string; keyCode: number; key: string; text?: 
 const keyOf = (name: string) => KEYS[name] ?? (/^[A-Z]$/i.test(name) ? { code: `Key${name.toUpperCase()}`, keyCode: name.toUpperCase().charCodeAt(0), key: name.toLowerCase(), text: name.toLowerCase() } : null);
 
 /** A static server for a built game folder, on a free port. */
-const serve = (root: string): Promise<{ url: string; close: () => void }> =>
+export const serve = (root: string): Promise<{ url: string; close: () => void }> =>
   new Promise((resolve) => {
     const types: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml", ".wav": "audio/wav", ".mp3": "audio/mpeg" };
     const server = http.createServer((req, res) => {
@@ -108,7 +108,8 @@ export const Playtest = {
     const browser = findBrowser();
     if (!browser) throw new Error("No Chrome or Edge on this PC to playtest with.");
     fs.mkdirSync(outDir, { recursive: true });
-    const site = await serve(distDir);
+    // A folder is served here; a URL (a preview link the app opens) is played where it is.
+    const site = /^https?:\/\//.test(distDir) ? { url: distDir, close: () => undefined } : await serve(distDir);
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), "playtest-"));
     const port = 9700 + Math.floor(Math.random() * 250);
     const chrome = spawn(browser, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1280,760", "--autoplay-policy=no-user-gesture-required", "--no-first-run", "about:blank"], { stdio: "ignore", windowsHide: true });
@@ -148,10 +149,30 @@ export const Playtest = {
         const out = await send("Runtime.evaluate", { expression: wrapped, returnByValue: true });
         return out.result?.result?.value as T;
       };
-      const key = async (name: string, type: "keyDown" | "keyUp") => {
-        const k = keyOf(name);
-        if (!k) throw new Error(`Unknown key "${name}"`);
-        await send("Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, ...(type === "keyDown" && k.text ? { text: k.text } : {}) });
+      // "ArrowUp+ArrowLeft" is a chord: every key goes down in order and comes up in reverse (a racer steers while
+      // accelerating). Every name is checked before any key goes down, so a typo never leaves a key held.
+      // A held key repeats, as a keyboard's does: one keydown and nothing until keyup left a hold at the mercy of
+      // a single event. On a busy PC (3 Dec) a fresh climb ignored a held → for 4 s once in two runs; a game that
+      // resets its keys (focus changes do) or misses the one event sees the key up for the rest of the hold. A repeat
+      // while the key is already down changes nothing in the game. Repeats carry no text, so nothing is typed.
+      const key = async (name: string, type: "keyDown" | "keyUp", repeat = false) => {
+        const names = name.length > 1 && name.includes("+") ? name.split("+") : [name];
+        const all = names.map((n) => {
+          const k = keyOf(n);
+          if (!k) throw new Error(`Unknown key "${n}"`);
+          return k;
+        });
+        for (const k of type === "keyDown" ? all : [...all].reverse()) {
+          await send("Input.dispatchKeyEvent", { type, key: k.key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, ...(repeat ? { autoRepeat: true } : type === "keyDown" && k.text ? { text: k.text } : {}) });
+        }
+      };
+      const REPEAT_MS = 250;
+      /** Hold `name` down for `ms`, repeating as a keyboard does. */
+      const holdFor = async (name: string, ms: number) => {
+        for (const end = Date.now() + ms; Date.now() < end; ) {
+          await sleep(Math.min(REPEAT_MS, end - Date.now()));
+          if (Date.now() < end) await key(name, "keyDown", true);
+        }
       };
       const frameExpr = `v && v.${scenario.frameField ?? "frame"}`;
       await send("Runtime.enable");
@@ -174,18 +195,23 @@ export const Playtest = {
           detail = `pressed ${step.press}`;
         } else if (step.hold) {
           await key(step.hold, "keyDown");
-          await sleep(step.ms ?? 500);
+          await holdFor(step.hold, step.ms ?? 500);
           await key(step.hold, "keyUp");
           detail = `held ${step.hold} ${step.ms ?? 500} ms`;
         } else if (step.holdUntil && step.until) {
           await key(step.holdUntil, "keyDown");
           let ok = false;
+          let repeatAt = Date.now() + REPEAT_MS;
           for (const deadline = Date.now() + timeout; Date.now() < deadline; ) {
             if ((await evaluate<unknown>(step.until)) === true) {
               ok = true;
               break;
             }
             await sleep(50);
+            if (Date.now() >= repeatAt) {
+              await key(step.holdUntil, "keyDown", true);
+              repeatAt = Date.now() + REPEAT_MS;
+            }
           }
           await key(step.holdUntil, "keyUp");
           passed = ok;

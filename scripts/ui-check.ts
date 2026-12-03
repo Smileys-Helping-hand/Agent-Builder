@@ -4,7 +4,7 @@
  * through, and saves screenshots. Reports script errors and failed requests. No
  * dependency: it drives the browser over the DevTools protocol.
  *
- *   npx tsx scripts/ui-check.ts [outDir]
+ *   npx tsx scripts/ui-check.ts [outDir]          (UI_SIZE=390,844 for a phone-sized window)
  *
  * With a running VM it opens the Lab's console and checks the screen really draws.
  */
@@ -27,7 +27,7 @@ const main = async () => {
   if (!browser) throw new Error("No Chrome or Edge here.");
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "ui-check-"));
   const port = 9300 + Math.floor(Math.random() * 400);
-  const chrome = spawn(browser, ["--headless=new", "--disable-gpu", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1500,1000", "--no-first-run", "about:blank"], { stdio: "ignore", windowsHide: true });
+  const chrome = spawn(browser, ["--headless=new", "--disable-gpu", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, `--window-size=${process.env.UI_SIZE ?? "1500,1000"}`, "--no-first-run", "about:blank"], { stdio: "ignore", windowsHide: true });
   let exitCode = 0;
   try {
     let target: { webSocketDebuggerUrl: string } | undefined;

@@ -12,6 +12,7 @@
  * documents are regenerated as findings accumulate and synced to Second-Brain.
  */
 import { ModelRouter } from "../tools/ModelRouter.js";
+import type { TaskKind } from "../tools/TaskRouter.js";
 import { Logger } from "../utils/Logger.js";
 import { emitServerEvent } from "../server/eventBus.js";
 import { WorkloadCoordinator } from "../utils/WorkloadCoordinator.js";
@@ -76,8 +77,15 @@ const extractJson = <T>(raw: string): T | null => {
   }
 };
 
-const generateJson = async <T>(prompt: string): Promise<T | null> => {
-  const first = extractJson<T>(await ModelRouter.generate(prompt));
+/**
+ * Reading a source is structured AND grounded: a faster model answers only if the Model Laboratory measured it
+ * passing every structured, research and reading challenge (TaskRouter). The retry, if it did not parse, is the
+ * main model's.
+ */
+const READS_SOURCES: TaskKind = { needs: ["structured", "research", "reading"], answerTokens: 700 };
+
+const generateJson = async <T>(prompt: string, task: TaskKind = READS_SOURCES): Promise<T | null> => {
+  const first = extractJson<T>(await ModelRouter.generate(prompt, { task }));
   if (first) return first;
   return extractJson<T>(
     await ModelRouter.generate(`${prompt}\n\nYour previous reply was not valid JSON. Reply with ONLY the JSON object, nothing else.`)

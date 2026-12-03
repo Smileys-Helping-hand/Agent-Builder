@@ -30,6 +30,7 @@ import {
   type BuildThought
 } from "./AutonomousOrchestrator.js";
 import { Logger } from "../utils/Logger.js";
+import { LEASE_BEAT_MS, liveOwner, pidAlive, type HistoryLease } from "./HistoryLease.js";
 import { DbKit, isPlatform } from "../database/DbKit.js";
 import { NetKit } from "../game/NetKit.js";
 import { DiskGuard } from "../utils/DiskGuard.js";
@@ -258,6 +259,49 @@ const summarise = (iteration: BuildIteration): IterationSummary => {
 
 /* ---------------- persistence ---------------- */
 
+/**
+ * Who owns the build history: the process running builds renews a lease beside it every 20 seconds.
+ *
+ * Loading this module used to recover at once: every "running" build became "interrupted" and the history was
+ * written, and every builds.json.*.tmp was deleted. Right for the builder starting after a restart; wrong for any
+ * other process that loads it while the builder runs. On 23 Nov a measuring script (it imported the planner, which
+ * imports this) marked two live builds interrupted in the shared file, and could have deleted the live builder's
+ * half-written save. Now a process that finds a fresh lease held by another live process only reads: no recovery,
+ * no temp clean-up, no writes. A lease goes stale 60 seconds after its last beat (a crash, a reboot), so the next
+ * builder to start still recovers what was really cut off.
+ */
+const LEASE_PATH = `${STORE_PATH}.owner`;
+let leaseTimer: NodeJS.Timeout | null = null;
+
+const readLease = (): HistoryLease | null => {
+  try {
+    return JSON.parse(fs.readFileSync(LEASE_PATH, "utf8")) as HistoryLease;
+  } catch {
+    return null;
+  }
+};
+
+/** Take the history: from now on this process recovers and writes it. Idempotent. */
+const claimHistory = (): void => {
+  if (leaseTimer) return;
+  const other = liveOwner(readLease());
+  if (other) Logger.warn("Starting a build while another live process owns the build history; this one takes it over", { other });
+  const beat = () => {
+    try {
+      fs.mkdirSync(path.dirname(LEASE_PATH), { recursive: true });
+      fs.writeFileSync(LEASE_PATH, JSON.stringify({ pid: process.pid, beatAt: now() } satisfies HistoryLease));
+    } catch {
+      // A missed beat only shortens the lease.
+    }
+  };
+  beat();
+  leaseTimer = setInterval(beat, LEASE_BEAT_MS);
+  leaseTimer.unref?.();
+};
+
+/** Another live process owns the history and this one never took it: read only. */
+const readOnly = (): boolean => !leaseTimer && liveOwner(readLease()) !== null;
+
 let writeTimer: NodeJS.Timeout | null = null;
 
 const writeNow = (): void => {
@@ -265,6 +309,7 @@ const writeNow = (): void => {
     clearTimeout(writeTimer);
     writeTimer = null;
   }
+  if (readOnly()) return;
   try {
     fs.mkdirSync(path.dirname(STORE_PATH), { recursive: true });
     const temp = `${STORE_PATH}.tmp`;
@@ -291,6 +336,7 @@ const writeInBackground = async (): Promise<void> => {
     saveAgain = true;
     return;
   }
+  if (readOnly()) return;
   saving = true;
   try {
     do {
@@ -357,10 +403,14 @@ const normalise = (raw: Partial<BuildRecord> & { buildId: string }): BuildRecord
 
 const load = (): void => {
   let records: Array<Partial<BuildRecord> & { buildId: string }> = [];
-  // Temp files from a process stopped mid-save.
+  const owner = liveOwner(readLease());
+  // Temp files from a process stopped mid-save: never the live owner's, which it is about to rename into place.
   try {
-    for (const name of fs.readdirSync(path.dirname(STORE_PATH))) {
-      if (name.startsWith(`${path.basename(STORE_PATH)}.`) && name.endsWith(".tmp")) fs.rmSync(path.join(path.dirname(STORE_PATH), name), { force: true });
+    for (const name of owner ? [] : fs.readdirSync(path.dirname(STORE_PATH))) {
+      if (!name.startsWith(`${path.basename(STORE_PATH)}.`) || !name.endsWith(".tmp")) continue;
+      const writer = Number(/\.(\d+)\.tmp$/.exec(name)?.[1]);
+      if (writer && writer !== process.pid && pidAlive(writer)) continue;
+      fs.rmSync(path.join(path.dirname(STORE_PATH), name), { force: true });
     }
   } catch {
     // No data folder yet.
@@ -380,8 +430,9 @@ const load = (): void => {
   for (const raw of Array.isArray(records) ? records : []) {
     if (!raw?.buildId) continue;
     const record = normalise(raw);
-    // Nothing survives a restart in memory, so whatever was mid-flight stopped.
-    if (record.state === "running" || record.state === "paused") {
+    // Nothing survives a restart in memory, so whatever was mid-flight stopped, unless another live process is
+    // running it: then this one is only reading (a script, a test, a second copy), and it is left as it is.
+    if (!owner && (record.state === "running" || record.state === "paused")) {
       interrupted += 1;
       record.state = "interrupted";
       // When it was last heard from, not now: the restart may be hours later.
@@ -403,6 +454,10 @@ const load = (): void => {
   if (interrupted > 0) {
     Logger.warn(`${interrupted} build(s) were interrupted by a restart`);
     writeNow();
+  }
+  if (owner) {
+    const live = [...history.values()].filter((record) => record.state === "running" || record.state === "paused").length;
+    if (live > 0) Logger.log(`Build history: ${live} build(s) are running in process ${owner}; read here, not recovered`);
   }
 };
 
@@ -582,6 +637,8 @@ export const BuildService = {
     const scope: BuildScope = { buildId, phase: "Getting ready", orderId: options.orderId ?? null, background: isBackgroundStart(options.startedBy), ...(model ? { model } : {}) };
 
     orchestrators.set(buildId, orchestrator);
+    // This process runs builds now: it owns the history (other processes that load it only read).
+    claimHistory();
     const record: BuildRecord = {
       buildId,
       projectName: config.projectName,

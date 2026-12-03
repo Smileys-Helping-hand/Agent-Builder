@@ -13,6 +13,7 @@ import { Workspace } from "./Workspace.js";
 import { AutoFix } from "./AutoFix.js";
 import { TypeFixer } from "./TypeFixer.js";
 import { findBrowser, renderPage } from "./SiteAudit.js";
+import { VisualInspect } from "./VisualInspect.js";
 import { pathToFileURL } from "url";
 import { CodeGuard } from "./CodeGuard.js";
 import { ASTVerifier } from "./ASTVerifier.js";
@@ -21,7 +22,8 @@ import { Logger } from "../utils/Logger.js";
 /** "tailoring": a template build still showing the template's sample content (added by the orchestrator). */
 /** "completeness": a new app that compiles but leaves out what its brief asked for (added by the orchestrator). */
 /** "runs": the built app opened in a real browser loads without errors and shows something. */
-export type CheckName = "install" | "typecheck" | "build" | "test" | "lint" | "tailoring" | "completeness" | "runs";
+/** "looks": rendered at desktop and phone widths, it fits the screen, its pictures load and its text is readable. */
+export type CheckName = "install" | "typecheck" | "build" | "test" | "lint" | "tailoring" | "completeness" | "runs" | "looks";
 
 export type CheckResult = {
   name: CheckName;
@@ -385,13 +387,39 @@ export class Verifier {
     };
   }
 
+  /**
+   * How the built app looks once it runs: rendered at 1280px and on a 390px phone, measured for sideways scrolling,
+   * pictures that do not load, text too faint to read and (as warnings) tap targets too small. Screenshots of both go
+   * to `shotsDir`. Fails only on what stops a person using it; the findings are written as instructions, so the
+   * repair pass corrects them. Null when there is no browser or no fresh build to look at.
+   */
+  static async looksCheck(root: string, builtSince = 0, shotsDir?: string): Promise<CheckResult | null> {
+    const page = path.join(root, "dist", "index.html");
+    if (!findBrowser() || !(await exists(page))) return null;
+    if ((await fs.stat(page)).mtimeMs < builtSince) return null;
+    const started = Date.now();
+    const report = await VisualInspect.inspect(path.join(root, "dist"), shotsDir).catch((error: unknown) => {
+      Logger.warn("Visual inspection could not run", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!report) return null;
+    const shots = [report.screenshots.desktop, report.screenshots.phone].filter(Boolean);
+    return {
+      name: "looks",
+      applicable: true,
+      passed: report.passed,
+      durationMs: Date.now() - started,
+      output: `${VisualInspect.describe(report)}${shots.length ? `\n\nScreenshots: ${shots.join(", ")}` : ""}`
+    };
+  }
+
   /** The same report with one more check, scored again. */
   static withCheck(report: VerificationReport, check: CheckResult): VerificationReport {
     return this.score([...report.checks.filter((existing) => existing.name !== check.name), check]);
   }
 
   private static score(checks: CheckResult[]): VerificationReport {
-    const weights: Record<CheckName, number> = { install: 25, typecheck: 20, build: 15, test: 35, lint: 5, tailoring: 30, completeness: 30, runs: 30 };
+    const weights: Record<CheckName, number> = { install: 25, typecheck: 20, build: 15, test: 35, lint: 5, tailoring: 30, completeness: 30, runs: 30, looks: 15 };
 
     const applicable = checks.filter((check) => check.applicable);
     const totalWeight = applicable.reduce((sum, check) => sum + weights[check.name], 0) || 1;

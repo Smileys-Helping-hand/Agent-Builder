@@ -8,6 +8,7 @@ import { gpuLock, type GpuPriority } from "../utils/GpuLock.js";
 import { ModelPerfLog } from "./ModelPerfLog.js";
 import { buildActivity, currentBuild } from "../utils/BuildContext.js";
 import { GameMode, GameModeOnError } from "../utils/GameMode.js";
+import { routeTask, type RouteChoice, type TaskKind } from "./TaskRouter.js";
 
 export type ModelProvider = "openai" | "ollama" | "lmstudio" | "anthropic" | "gemini";
 export type ModelRole = "code" | "visual" | "animation" | "3d" | "prompter" | "qa" | "general";
@@ -20,6 +21,13 @@ export type GenerateOptions = {
   priority?: GpuPriority;
   /** The answer so far, as it is written (local models; other providers call it once at the end). */
   onText?: (textSoFar: string) => void;
+  /**
+   * A small, checkable call (a JSON object, a tool choice): it may be answered by a faster model that the
+   * Model Laboratory measured passing every challenge of this kind (TaskRouter). Ignored when a model is named.
+   */
+  task?: TaskKind;
+  /** Told where a task went: a caller can ask the main model again when a routed answer will not do. */
+  onRoute?: (route: RouteChoice | null) => void;
 };
 
 const asProvider = (value: string | undefined): ModelProvider | null => {
@@ -339,18 +347,26 @@ export class ModelRouter {
     // A paused build, or practice while someone's build runs, waits here (BuildGate).
     if (isLocalProvider) await BuildGate.wait(currentBuild()?.buildId);
     const startedAt = Date.now();
-    const response = isLocalProvider
-      ? await ModelRouter.waitingOut(() => gpuLock.run(() => dispatch(provider, prompt, options.model, options.onText), options.priority))
-      : await dispatch(provider, prompt, options.model, options.onText);
+    // Routing is decided when the call reaches the card, so "what is loaded" is what the call will find.
+    let route: RouteChoice | null = null;
+    const routable = provider === "ollama" && options.task && !options.model && !currentBuild()?.model;
+    const send = async () => {
+      if (routable) route = await routeTask(options.task!, prompt.length, process.env.OLLAMA_MODEL ?? process.env.MODEL ?? "qwen2.5-coder:7b").catch(() => null);
+      return dispatch(provider, prompt, route?.routed ? route.model : options.model, options.onText);
+    };
+    const response = isLocalProvider ? await ModelRouter.waitingOut(() => gpuLock.run(send, options.priority)) : await send();
     options.onText?.(response);
 
+    const chosen = route as RouteChoice | null;
+    options.onRoute?.(chosen);
     void ModelPerfLog.record({
       timestamp: new Date().toISOString(),
       provider,
-      model: options.model ?? "(default)",
+      model: chosen?.routed ? chosen.model : options.model ?? "(default)",
       durationMs: Date.now() - startedAt,
       promptChars: prompt.length,
-      responseChars: response.length
+      responseChars: response.length,
+      ...(options.task ? { task: options.task.needs.join("+"), route: chosen?.reason ?? "not routed" } : {})
     });
 
     return response;

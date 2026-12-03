@@ -257,6 +257,39 @@ export const CodeGuard = {
     return null;
   },
 
+  /**
+   * A project's package.json, with a model's version of it taken as a wish list: dependencies it lacks are added
+   * (except `refuse`d ones), and nothing it already has (dependencies, versions, scripts, name) is removed or changed.
+   * On 11 November two repairs rewrote NexusOS's package.json from its 45 dependencies and its scripts down to two
+   * packages, and every typecheck after that failed on modules that were no longer installed. Null when there is
+   * nothing to add (the caller keeps the file as it is) or either text is not JSON.
+   */
+  mergeManifest(current: string, proposed: string, refuse: ReadonlySet<string> = new Set()): { merged: string; added: string[]; refused: string[] } | null {
+    let now: Record<string, any>;
+    let wanted: Record<string, any>;
+    try {
+      now = JSON.parse(current);
+      wanted = JSON.parse(proposed);
+    } catch {
+      return null;
+    }
+    if (!now || typeof now !== "object" || !wanted || typeof wanted !== "object") return null;
+    const added: string[] = [];
+    const refused: string[] = [];
+    for (const field of ["dependencies", "devDependencies"] as const) {
+      for (const [name, version] of Object.entries((wanted[field] ?? {}) as Record<string, unknown>)) {
+        if (now.dependencies?.[name] || now.devDependencies?.[name] || typeof version !== "string") continue;
+        if (refuse.has(name)) {
+          refused.push(name);
+          continue;
+        }
+        now[field] = { ...(now[field] ?? {}), [name]: version };
+        added.push(name);
+      }
+    }
+    return added.length ? { merged: `${JSON.stringify(now, null, 2)}\n`, added, refused } : refused.length ? { merged: current, added, refused } : null;
+  },
+
   /** The code inside a model's answer for one file. */
   clean(filePath: string, content: string): string {
     if (!CODE.test(filePath)) return content;

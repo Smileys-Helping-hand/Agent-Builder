@@ -24,6 +24,7 @@ import { StudyCourse } from "../research/StudyCourse.js";
 import { AgentActivity } from "../state/AgentActivity.js";
 import { JarvisLibrary } from "../state/JarvisLibrary.js";
 import { ModelRouter } from "../tools/ModelRouter.js";
+import type { TaskKind } from "../tools/TaskRouter.js";
 import { Logger } from "../utils/Logger.js";
 import { authenticateAgent, type AgentRequest } from "./agentAuth.js";
 import { BRIDGE_ACTIONS, callAsCaller, resolveBridgeAction } from "./jarvisActions.js";
@@ -126,6 +127,9 @@ const contextLines = (): string => {
   return [...builds, ...topics, ...courses, ...ideas].join("\n") || "- nothing yet";
 };
 
+/** What planning one request needs from a model, in the Model Laboratory's terms (TaskRouter). */
+export const PLAN_TASK: TaskKind = { needs: ["structured", "tool-use"], answerTokens: 120, measured: "planner" };
+
 export const planPrompt = (text: string): string =>
   [
     "You turn one request into one Agent Builder action. Answer with JSON only, no other words:",
@@ -158,8 +162,12 @@ export const registerBuilderAskRoutes = (app: Express) => {
 
     let plan: Plan | null = null;
     try {
-      // Jarvis is waiting on this: ahead of research and builds on the GPU.
-      plan = parsePlan(await ModelRouter.generate(planPrompt(text), { priority: "interactive" }));
+      // Jarvis is waiting on this: ahead of research and builds on the GPU. Choosing one action is a tool call:
+      // a faster model the lab measured passing every structured and tool-use challenge may answer it (TaskRouter);
+      // if its plan does not parse, the main model is asked.
+      let routed = false;
+      plan = parsePlan(await ModelRouter.generate(planPrompt(text), { priority: "interactive", task: PLAN_TASK, onRoute: (r) => (routed = Boolean(r?.routed)) }));
+      if (!plan && routed) plan = parsePlan(await ModelRouter.generate(planPrompt(text), { priority: "interactive" }));
     } catch (error) {
       return res.status(503).json({ ok: false, error: `The builder's model could not read the request: ${error instanceof Error ? error.message : String(error)}` });
     }

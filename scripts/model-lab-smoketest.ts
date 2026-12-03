@@ -93,6 +93,49 @@ await check("the scorecard compares the same model with and without knowledge, a
   assert.equal(card.sinceBenching?.withRuns, 1);
 });
 
+await check("routing by benchmark: a call goes to a faster model only on lab evidence for every skill it needs, counting the switch", async () => {
+  const { chooseModel, evidenceFrom } = await import("../src/tools/TaskRouter.js");
+  const call = (category: string, passed: boolean, ptps = 100) => ({ challenge: category, category, passed, detail: "", ttftMs: 10, tokensPerSec: 10, promptTokensPerSec: ptps, outputTokens: 10, wallMs: 10, error: null });
+  const lab = (model: string, loadMs: number, tps: number, ptps: number, cats: Record<string, number>, errors = 0) => ({
+    model, state: "done", reason: null, loadMs, gpuPercent: 100, loadedGB: 1, peakVramMB: 1, peakRamUsedMB: 1, ramIncreaseMB: 1, errors,
+    calls: [...Object.entries(cats).map(([c, v]) => call(c, v === 1, ptps)), call("long-context", true, ptps)], score: 1, byCategory: cats, medianTokensPerSec: tps, medianTtftMs: 10
+  });
+  // The numbers measured on this PC on 22 November: 14b 88.5 s to load, 7.8 t/s; 3b 27.6 s, 141 t/s, no research.
+  const evidence = evidenceFrom([{ id: "l1", startedAt: "2026-11-22", finishedAt: "2026-11-22", state: "done", numCtx: 16384, challenges: [], recommendation: null, results: [
+    lab("big", 88_500, 7.8, 220, { structured: 1, "tool-use": 1, research: 1, reading: 1 }),
+    lab("small", 27_571, 141, 4100, { structured: 1, "tool-use": 1, research: 0, reading: 1 }),
+    lab("flaky", 1000, 300, 9000, { structured: 1, "tool-use": 1, research: 1, reading: 1 }, 2)
+  ] } as never]);
+  const tool = { needs: ["structured", "tool-use"] as const, answerTokens: 120 };
+  const ask = (loaded: string[], task: { needs: readonly string[]; answerTokens?: number } = tool, promptChars = 12_000) => chooseModel({ task: task as never, promptChars, mainModel: "big", loaded, evidence });
+
+  const warm = ask(["small"]);
+  assert.equal(warm.model, "small", "the small model is loaded and passed every structured and tool-use challenge");
+  assert.equal(warm.routed, true);
+  assert.match(warm.reason, /passed every structured\/tool-use challenge.*already loaded/);
+  assert.equal(ask([]).model, "small", "nothing loaded: the small model loads faster than the big one");
+  const busy = ask(["big"]);
+  assert.equal(busy.routed, false, "the big model is loaded: evicting it costs its reload, so it answers");
+  assert.ok(busy.estimates.small > busy.estimates.big);
+  const grounded = ask(["small"], { needs: ["structured", "research"] });
+  assert.equal(grounded.routed, false, "the right shape is not enough: the small model failed research");
+  assert.match(grounded.reason, /small did not pass every research challenge; flaky had errors/);
+  assert.equal(ask(["small"], tool, 60_000).routed, false, "a prompt longer than any the lab measured stays on the main model");
+  assert.equal(chooseModel({ task: tool as never, promptChars: 100, mainModel: "unmeasured", loaded: ["small"], evidence }).routed, false, "no baseline for the main model, no routing");
+
+  // Lab skills are necessary, not sufficient: measured on the planner's real requests (23 Nov), the 3b got 7 of 13 right.
+  const { taskScoresFrom } = await import("../src/tools/TaskRouter.js");
+  const planner = { ...tool, measured: "planner" };
+  const scores = taskScoresFrom({ task: "planner", rows: [{ model: "big", correct: 12, total: 13 }, { model: "small", correct: 7, total: 13 }] }, "planner");
+  const measured = chooseModel({ task: planner as never, promptChars: 10_000, mainModel: "big", loaded: ["small"], evidence, taskScores: scores });
+  assert.equal(measured.routed, false, "the small model did worse on the real task than the main model");
+  assert.match(measured.reason, /small got 54% of "planner" right against 92% for big/);
+  assert.equal(chooseModel({ task: planner as never, promptChars: 10_000, mainModel: "big", loaded: ["small"], evidence, taskScores: null }).routed, false, "a named task not yet measured is not routed");
+  const asGood = taskScoresFrom({ task: "planner", rows: [{ model: "big", correct: 12, total: 13 }, { model: "small", correct: 12, total: 13 }] }, "planner");
+  assert.equal(chooseModel({ task: planner as never, promptChars: 10_000, mainModel: "big", loaded: ["small"], evidence, taskScores: asGood }).model, "small", "as good on the task and loaded: it answers");
+  assert.equal(taskScoresFrom({ task: "other", rows: [] }, "planner"), null, "another task's measurement is not evidence for this one");
+});
+
 await check("in Gaming Mode a build's model call waits until Resume; a direct question is refused at once", async () => {
   const { GameMode } = await import("../src/utils/GameMode.js");
   const { ModelRouter } = await import("../src/tools/ModelRouter.js");
