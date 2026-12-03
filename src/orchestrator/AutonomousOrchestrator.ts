@@ -21,6 +21,8 @@ import { ArtStudio, artName, type ArtRequest } from "../media/ArtStudio.js";
 import { withContentPhotos } from "../media/SitePhotos.js";
 import { Workspace } from "./Workspace.js";
 import { Verifier, type CheckResult, type VerificationReport } from "./Verifier.js";
+import { runFeatureGate, waitingCheck } from "./FeatureGate.js";
+import { findBrowser } from "./SiteAudit.js";
 import { Executor } from "./Executor.js";
 import { createPatch } from "diff";
 import { LessonMemory, type Lesson } from "../learning/LessonMemory.js";
@@ -2699,6 +2701,48 @@ src/App.tsx, and add a test for its logic. No placeholders, hard-coded values or
     };
   }
 
+  /**
+   * A site built from one of our templates is only done when what its brief asked for works in a browser: each
+   * feature is tried as a customer would (FeatureGate). Fynbos Physio scored 100 twice on reworded salon content
+   * because its must-show list was two phrases the page already had; booking, availability, validation, saving,
+   * cancelling and the practice view were never tried. The browser journeys are costly, so they run once the rest
+   * passes; until then the check stands as not tried, which is not passed.
+   *
+   * Off unless FEATURE_CHECK=on: on 3 December the finished Fynbos, which books, cancels and keeps bookings, failed
+   * it too (the 14b tester ends behaviour journeys at the step limit without a verdict; backlog P3.17). A check that
+   * rejects working apps would block every template build, so it waits until behaviour journeys are reliable.
+   */
+  private async featuresCheck(iteration: number, report: VerificationReport, looks: CheckResult | null): Promise<CheckResult | null> {
+    if (process.env.FEATURE_CHECK !== "on") return null;
+    if (!this.config.workingDir || this.isStarter() || !fs.existsSync(path.join(this.workspace.root, "template.json"))) return null;
+    if (!findBrowser()) return waitingCheck("there is no Chrome or Edge on this PC to try them in");
+    const blocking = report.checks.find((check) => check.applicable && !check.passed && check.name !== "looks" && check.name !== "features");
+    if (blocking) return waitingCheck(`the ${blocking.name} check fails first`);
+    const brief = [this.config.description, ...this.guidance.map((note) => note.text)].join("\n");
+    try {
+      const gate = await runFeatureGate({
+        projectRoot: this.workspace.root,
+        brief,
+        ask: (prompt, options) => ModelRouter.generate(prompt, { maxTokens: options?.maxTokens }),
+        looks: looks ? { passed: looks.passed, output: looks.output } : null,
+        log: (line) => Logger.info(`Feature check: ${line}`, { buildId: this.buildId })
+      });
+      if (!gate) return null;
+      const c = gate.report.coverage;
+      this.think(
+        iteration,
+        gate.report.passed ? "check" : "critique",
+        gate.report.passed ? `Tried every feature in a browser: all ${c.required} work` : `Tried the features in a browser: ${c.verified} of ${c.required} work`,
+        gate.report.results.map((r) => `${r.status === "verified" ? "✓" : r.status === "partial" ? "~" : r.status === "untested" ? "?" : "✗"} ${r.id} ${r.text} (${r.status})`).join("\n")
+      );
+      return gate.check;
+    } catch (error) {
+      if (error instanceof GameModeOnError) throw error;
+      Logger.warn("Feature check could not run", { error: (error as Error)?.message });
+      return waitingCheck(`the browser check could not run (${(error as Error)?.message ?? error})`);
+    }
+  }
+
   /** What stopped the last pass, so the next one goes straight at it. */
   private lastBlocker(previous: BuildIteration): string {
     const blocker = previous.verification?.blockingCheck;
@@ -3078,6 +3122,7 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
     await this.removeInventedContact();
     const verifyStarted = Date.now();
     let report = await Verifier.verify(this.workspace, { scaffoldTests: !this.config.workingDir, autofix: !this.config.workingDir || fromOurTemplate });
+    let looks: CheckResult | null = null;
     // Our own apps (a template or the starter) are opened in a real browser:
     // the one check that says a person would see a working app.
     if (fromOurTemplate) {
@@ -3087,7 +3132,7 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
       // The screenshots are kept beside the build's records, not in the project (whose every file is committed).
       if (runs?.passed) {
         const shots = path.resolve("data", "visual-checks", path.basename(this.workspace.root), `pass-${iteration}`);
-        const looks = await Verifier.looksCheck(this.workspace.root, verifyStarted, shots).catch(() => null);
+        looks = await Verifier.looksCheck(this.workspace.root, verifyStarted, shots).catch(() => null);
         if (looks) report = Verifier.withCheck(report, looks);
       }
     }
@@ -3104,6 +3149,8 @@ Rules that keep this build passing its checks (install, typecheck, build, tests)
     if (tailoring) report = Verifier.withCheck(report, tailoring);
     const completeness = await this.completenessCheck(iteration, report);
     if (completeness) report = Verifier.withCheck(report, completeness);
+    const features = await this.featuresCheck(iteration, report, looks);
+    if (features) report = Verifier.withCheck(report, features);
     const line = report.checks
       .filter((check) => check.applicable)
       .map((check) => `${check.name} ${check.passed ? "✓" : "✗"}`)

@@ -23,7 +23,8 @@ import { Logger } from "../utils/Logger.js";
 /** "completeness": a new app that compiles but leaves out what its brief asked for (added by the orchestrator). */
 /** "runs": the built app opened in a real browser loads without errors and shows something. */
 /** "looks": rendered at desktop and phone widths, it fits the screen, its pictures load and its text is readable. */
-export type CheckName = "install" | "typecheck" | "build" | "test" | "lint" | "tailoring" | "completeness" | "runs" | "looks";
+/** "features": every feature the brief asked for, tried in a real browser (FeatureGate); words on a page do not count. */
+export type CheckName = "install" | "typecheck" | "build" | "test" | "lint" | "tailoring" | "completeness" | "runs" | "looks" | "features";
 
 export type CheckResult = {
   name: CheckName;
@@ -419,7 +420,7 @@ export class Verifier {
   }
 
   private static score(checks: CheckResult[]): VerificationReport {
-    const weights: Record<CheckName, number> = { install: 25, typecheck: 20, build: 15, test: 35, lint: 5, tailoring: 30, completeness: 30, runs: 30, looks: 15 };
+    const weights: Record<CheckName, number> = { install: 25, typecheck: 20, build: 15, test: 35, lint: 5, tailoring: 30, completeness: 30, runs: 30, looks: 15, features: 40 };
 
     const applicable = checks.filter((check) => check.applicable);
     const totalWeight = applicable.reduce((sum, check) => sum + weights[check.name], 0) || 1;

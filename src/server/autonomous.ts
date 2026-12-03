@@ -19,6 +19,7 @@ import type { Express, Request, Response } from "express";
 import { signLink, verifyLink } from "../utils/SignedLinks.js";
 
 import { BuildService, buildEvents, type BuildRecord } from "../orchestrator/BuildService.js";
+import { storeFor } from "../orchestrator/FeatureGate.js";
 import { Packager } from "../orders/Packager.js";
 import { HEAD_STARTS, type HeadStart } from "../orchestrator/AutonomousOrchestrator.js";
 import { APP_PLATFORMS, AppBuilder, type AppPlatform } from "../orders/AppBuilder.js";
@@ -735,6 +736,29 @@ export const registerAutonomousRoutes = (app: Express) => {
     const build = BuildService.view(req.params.buildId);
     if (!build) return res.status(404).json({ error: "Unknown build." });
     res.json({ buildId: build.buildId, totalIterations: build.iterationDetail.length, iterations: build.iterationDetail });
+  });
+
+  /**
+   * What the brief asked for and whether each feature was shown working in a browser: the spec written from the
+   * customer's words, and the last feature check (each requirement's status, method, the steps tried, coverage).
+   * GET /api/autonomous/:buildId/features
+   */
+  app.get("/api/autonomous/:buildId/features", authenticateAgent("read"), (req: Request, res: Response) => {
+    const build = BuildService.view(req.params.buildId);
+    if (!build) return res.status(404).json({ error: "Unknown build." });
+    if (!build.outputDir) return res.status(404).json({ error: "This build has no project folder." });
+    const store = storeFor(build.outputDir);
+    const read = (name: string): unknown => {
+      try {
+        return JSON.parse(fs.readFileSync(path.join(store, name), "utf8"));
+      } catch {
+        return null;
+      }
+    };
+    const spec = read("spec.json");
+    const report = read("report.json");
+    if (!spec && !report) return res.status(404).json({ error: "Its features have not been checked in a browser yet." });
+    res.json({ buildId: build.buildId, projectName: build.projectName, spec, report });
   });
 
   /**

@@ -28,6 +28,11 @@ export type GenerateOptions = {
   task?: TaskKind;
   /** Told where a task went: a caller can ask the main model again when a routed answer will not do. */
   onRoute?: (route: RouteChoice | null) => void;
+  /**
+   * The longest answer wanted, in tokens (local models; default OLLAMA_NUM_PREDICT, 8192). A call that expects one
+   * short JSON object should set it: with context shift on, a model that rambles otherwise writes for half an hour.
+   */
+  maxTokens?: number;
 };
 
 const asProvider = (value: string | undefined): ModelProvider | null => {
@@ -99,7 +104,7 @@ export const ollamaOptions = (model?: string) => ({
  */
 const ollamaAgent = new Agent({ headersTimeout: 30 * 60_000, bodyTimeout: 30 * 60_000, connectTimeout: 30_000 });
 
-const generateWithOllama = async (prompt: string, model?: string, onText?: (textSoFar: string) => void): Promise<string> => {
+const generateWithOllama = async (prompt: string, model?: string, onText?: (textSoFar: string) => void, maxTokens?: number): Promise<string> => {
   const baseUrl = process.env.OLLAMA_BASE_URL ?? process.env.OLLAMA_URL ?? "http://localhost:11434";
   // A build can write with its own model (a site tailored from a template: SITE_BUILD_MODEL); a call that names one keeps it.
   const targetModel = model ?? currentBuild()?.model ?? process.env.OLLAMA_MODEL ?? process.env.MODEL ?? "qwen2.5-coder:7b";
@@ -121,7 +126,7 @@ const generateWithOllama = async (prompt: string, model?: string, onText?: (text
       prompt,
       stream: true,
       keep_alive: keepAlive,
-      options: ollamaOptions(targetModel)
+      options: { ...ollamaOptions(targetModel), ...(maxTokens && maxTokens > 0 ? { num_predict: Math.floor(maxTokens) } : {}) }
     })
   });
 
@@ -214,10 +219,10 @@ const generateWithLMStudio = async (prompt: string, model?: string): Promise<str
   return data.choices?.[0]?.message?.content ?? "";
 };
 
-const dispatch = (provider: ModelProvider, prompt: string, model?: string, onText?: (textSoFar: string) => void): Promise<string> => {
+const dispatch = (provider: ModelProvider, prompt: string, model?: string, onText?: (textSoFar: string) => void, maxTokens?: number): Promise<string> => {
   switch (provider) {
     case "ollama":
-      return generateWithOllama(prompt, model, onText);
+      return generateWithOllama(prompt, model, onText, maxTokens);
     case "lmstudio":
       return generateWithLMStudio(prompt, model);
     case "anthropic":
@@ -352,7 +357,7 @@ export class ModelRouter {
     const routable = provider === "ollama" && options.task && !options.model && !currentBuild()?.model;
     const send = async () => {
       if (routable) route = await routeTask(options.task!, prompt.length, process.env.OLLAMA_MODEL ?? process.env.MODEL ?? "qwen2.5-coder:7b").catch(() => null);
-      return dispatch(provider, prompt, route?.routed ? route.model : options.model, options.onText);
+      return dispatch(provider, prompt, route?.routed ? route.model : options.model, options.onText, options.maxTokens);
     };
     const response = isLocalProvider ? await ModelRouter.waitingOut(() => gpuLock.run(send, options.priority)) : await send();
     options.onText?.(response);

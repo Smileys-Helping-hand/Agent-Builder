@@ -46,6 +46,8 @@
     "test:jarvis-library": "tsx scripts/jarvis-library-smoketest.ts",
     "test:builder-ask": "tsx scripts/builder-ask-smoketest.ts",
     "test:build-history": "tsx scripts/build-history-smoketest.ts",
+    "test:feature-check": "tsx scripts/feature-check-smoketest.ts",
+    "feature-check": "tsx scripts/feature-check.ts",
     "test:screens": "tsx scripts/screens-smoketest.ts",
     "test:partner-orders": "tsx scripts/partner-orders-smoketest.ts",
     "test:sqlite-lock": "tsx scripts/sqlite-lock-smoketest.ts",
