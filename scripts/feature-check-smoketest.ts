@@ -17,7 +17,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
-import { checkLines, colourName, countsAsEvidence, describeReport, judgeJourney, keptJourneys, matchable, parseMove, REPLY_TOKENS, runFeatureCheck, shows, skepticPrompt, type Journey, type Snapshot } from "../src/orchestrator/FeatureCheck.js";
+import { checkLines, colourName, countsAsEvidence, describeReport, judgeJourney, keptJourneys, matchable, parseMove, parsePlan, REPLY_TOKENS, runFeatureCheck, shows, skepticPrompt, type Journey, type Snapshot } from "../src/orchestrator/FeatureCheck.js";
 import { customerWords, guessKind, parseSpec, sentenceSpec, type FeatureSpec } from "../src/orchestrator/FeatureSpec.js";
 import { findBrowser } from "../src/orchestrator/SiteAudit.js";
 
@@ -143,6 +143,7 @@ let calls = 0;
 const tester = (skeptic: boolean) => async (prompt: string) => {
   calls++;
   if (/^A tester says this requirement/.test(prompt)) return JSON.stringify({ shown: skeptic, why: skeptic ? "the steps show it" : "not convinced" });
+  if (/^A QA tester is about to check/.test(prompt)) return '{"plan":["Fill Name","Fill Phone","Click Book","Check the reference"]}';
   const id = /The requirement \(\w+\): (.+)/.exec(prompt)?.[1] ?? "";
   const req = spec.requirements.find((r) => r.text === id)!;
   const done = (/What you have done so far:\n([\s\S]*?)\n\n/.exec(prompt)?.[1] ?? "").split("\n").filter((l) => /^\d+\. /.test(l)).length;
@@ -335,6 +336,70 @@ check(
   repeatedSteps.length >= 2 && !repeatedSteps[0].ok && repeatedSteps[1].ok && repeatedSteps[0].text !== repeatedSteps[1].text,
   JSON.stringify(repeatedSteps.map((s) => [s.text, s.ok]))
 );
+// ── Behaviour journeys: a plan, choices the app marks, and actions that cannot work refused (3 December) ─────────
+check(
+  "a plan is read leniently and kept short",
+  parsePlan('Plan:\n{"plan":["Click Thandi Mokoena","  Fill   Phone ",""]}').join("|") === "Click Thandi Mokoena|Fill Phone" && parsePlan("no plan").length === 0
+);
+const choiceDir = site(
+  "choice",
+  `<!doctype html><html><head><meta charset="utf-8"><title>Fynbos Physio</title></head><body><h1>Choose who treats you</h1>
+<button aria-pressed="true" id="first">First available</button><button aria-pressed="false" id="thandi">Thandi Mokoena</button><button aria-pressed="false" id="pieter">Pieter van Wyk</button>
+<script>for (const b of document.querySelectorAll("button")) b.onclick = () => { for (const o of document.querySelectorAll("button")) o.setAttribute("aria-pressed", String(o === b)); };</script></body></html>`
+);
+const chooseReq = { id: "R2", text: "Patients choose a practitioner or first available", kind: "behaviour" as const, severity: "must" as const, accept: "click a practitioner; the app shows them as chosen" };
+const choosePrompts: string[] = [];
+const chooser = async (p: string) => {
+  choosePrompts.push(p);
+  if (/^A tester says/.test(p)) return '{"shown":true,"why":"Thandi became the chosen practitioner"}';
+  if (/^A QA tester is about to check/.test(p)) return '{"plan":["Click Thandi Mokoena","Check she is selected"]}';
+  const done = (/What you have done so far:\n([\s\S]*?)\n\n/.exec(p)?.[1] ?? "").split("\n").filter((l) => /^\d+\. /.test(l)).length;
+  const thandi = /\[(\d+)\] button "Thandi Mokoena"/.exec(p)?.[1];
+  if (done === 0 && !/is a button: it can only be clicked/.test(p)) return JSON.stringify({ action: "fill", target: thandi, value: "Thandi" });
+  if (done === 0) return JSON.stringify({ action: "click", target: thandi });
+  if (done === 1) return '{"action":"check","text":"Selected: Thandi Mokoena","present":true}';
+  return '{"action":"done","verdict":"works","why":"Thandi is marked as chosen"}';
+};
+const chose = await runFeatureCheck({ distDir: choiceDir, brief, spec: { ...spec, requirements: [chooseReq] }, ask: chooser });
+const choseSteps = chose?.results[0].steps ?? [];
+check(
+  "a choice the app marks shows as 'Selected: <name>' and verifies; 'fill' on a button is refused without costing a step; the tester sees its plan",
+  chose?.results[0].status === "verified" &&
+    choseSteps.length === 2 && choseSteps[0].action === "click" && choseSteps[1].evidence === true &&
+    choosePrompts.some((p) => /Your plan \(follow it in order/.test(p) && /1\. Click Thandi Mokoena/.test(p)),
+  `${chose?.results[0].status} ${JSON.stringify(choseSteps.map((s) => [s.action, s.text ?? s.target?.name, s.ok, s.evidence]))}`
+);
+const already = await runFeatureCheck({
+  distDir: choiceDir,
+  brief,
+  spec: { ...spec, requirements: [chooseReq] },
+  ask: async (p) => (/^A tester says/.test(p) ? '{"shown":true}' : /^A QA tester/.test(p) ? '{"plan":[]}' : /What you have done so far:\nnothing yet/.test(p) ? '{"action":"check","text":"Selected: First available","present":true}' : '{"action":"done","verdict":"works","why":"chosen"}')
+});
+check("a choice that was already marked when the page opened proves nothing", already?.results[0].status === "failed", `${already?.results[0].status}`);
+// A page that stops answering (an endless loop behind a button) is not a verdict, and does not end the run.
+const hangDir = site(
+  "hang",
+  `<!doctype html><html><head><meta charset="utf-8"><title>Fynbos Physio</title></head><body><h1>Fynbos Physio</h1><p>Open Monday to Saturday.</p>
+<button id="freeze">Freeze</button><script>document.getElementById("freeze").onclick = () => { for (;;) {} };</script></body></html>`
+);
+const freezeReq = { id: "R1", text: "Pressing Freeze shows a message", kind: "behaviour" as const, severity: "must" as const, accept: "press Freeze, a message appears" };
+const hoursReq = { id: "R2", text: "Shows the opening days", kind: "content" as const, severity: "must" as const, accept: "the page says Monday to Saturday" };
+const hung = await runFeatureCheck({
+  distDir: hangDir,
+  brief,
+  spec: { ...spec, requirements: [freezeReq, hoursReq] },
+  ask: async (p) => {
+    if (/^A tester says/.test(p)) return '{"shown":true}';
+    if (/^A QA tester/.test(p)) return '{"plan":["Click Freeze"]}';
+    if (/requirement \(content\)/.test(p)) return /Your last check PASSED/.test(p) ? '{"action":"done","verdict":"works","why":"days shown"}' : '{"action":"check","text":"Monday to Saturday","present":true}';
+    return JSON.stringify({ action: "click", target: /\[(\d+)\] button "Freeze"/.exec(p)?.[1] });
+  }
+});
+check(
+  "a page that stops answering leaves that requirement untested (not failed), and the next one is still checked in a fresh browser",
+  hung?.results[0].status === "untested" && /stopped answering/.test(hung.results[0].why) && hung.results[1].status === "verified" && !hung.passed,
+  JSON.stringify(hung?.results.map((r) => [r.id, r.status, r.why.slice(0, 80)]))
+);
 const wrongPrice = await runFeatureCheck({
   distDir: pricesDir,
   brief,
@@ -357,7 +422,7 @@ const priceLazy = await runFeatureCheck({
 });
 check(
   "a behaviour still needs a change it caused: a price already on the page fails it, with no 'conclude now' nudge",
-  priceLazy?.results[0].status === "failed" && !behaviourPrompts.some((p) => /Your last check PASSED/.test(p)) && /this requirement is BEHAVIOUR/.test(behaviourPrompts[0] ?? ""),
+  priceLazy?.results[0].status === "failed" && !behaviourPrompts.some((p) => /Your last check PASSED/.test(p)) && behaviourPrompts.some((p) => /this requirement is BEHAVIOUR/.test(p)),
   `${priceLazy?.results[0].status}`
 );
 

@@ -119,7 +119,11 @@ export const OUTLINE_JS = `(() => {
     regions.push({ n, kind, name, nth, text: clean(el.innerText).slice(0, 4000) });
     if (regions.length >= 40) break;
   }
-  return { items, regions, text: document.body ? document.body.innerText : "" };
+  // A choice the app itself marks (aria-pressed/selected/current, a "selected" or "active" class) is read as a line of
+  // text, so choosing a practitioner can be seen and checked like any message. Typed values and the browser's own
+  // checkbox and radio ticks are not: they show what the tester did, not what the app did.
+  const chosen = items.filter((i) => i.selected && !["textbox", "select", "checkbox", "radio"].includes(i.kind)).map((i) => "Selected: " + i.name);
+  return { items, regions, text: (document.body ? document.body.innerText : "") + (chosen.length ? "\\n" + chosen.join("\\n") : "") };
 })()`;
 
 const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
@@ -357,10 +361,18 @@ export class FeaturePage {
     }
   }
 
-  private send(method: string, params: Record<string, unknown> = {}): Promise<{ result?: Record<string, any> }> {
-    return new Promise((resolve) => {
+  /** One browser command. A page that never answers (a blocked script, a closed tab) fails it after 30 s, not never. */
+  private send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<{ result?: Record<string, any> }> {
+    return new Promise((resolve, reject) => {
       const n = ++this.id;
-      this.waiting.set(n, resolve);
+      const timer = setTimeout(() => {
+        this.waiting.delete(n);
+        reject(new Error(`the browser did not answer ${method} in ${Math.round(timeoutMs / 1000)} s`));
+      }, timeoutMs);
+      this.waiting.set(n, (message) => {
+        clearTimeout(timer);
+        resolve(message);
+      });
       this.ws.send(JSON.stringify({ id: n, method, params }));
     });
   }
@@ -505,9 +517,18 @@ const stepLine = (step: JourneyStep): string => {
   return `${what} → ${result}`;
 };
 
-export const testerPrompt = (brief: string, req: FeatureRequirement, steps: JourneyStep[], outline: Outline, changes: { added: string[]; removed: string[] } | null, note: string): string => {
+export const testerPrompt = (
+  brief: string,
+  req: FeatureRequirement,
+  steps: JourneyStep[],
+  outline: Outline,
+  changes: { added: string[]; removed: string[] } | null,
+  note: string,
+  plan: string[] = []
+): string => {
   const items = outline.items.map(describeItem).join("\n");
   const regions = outline.regions.map((r) => `(S${r.n}) ${r.kind} "${r.name}"`).join("\n");
+  const chosen = outline.text.split("\n").filter((l) => l.startsWith("Selected: "));
   return `You are a QA tester checking ONE requirement of a web app, in a real browser, by using it as a customer would.
 
 What the customer asked for:
@@ -515,7 +536,7 @@ ${brief.slice(0, 1800)}
 
 The requirement (${req.kind}): ${req.text}
 How to tell it works: ${req.accept}
-
+${plan.length ? `\nYour plan (follow it in order; if the page differs, do the nearest thing it offers):\n${plan.map((p, i) => `  ${i + 1}. ${p}`).join("\n")}\n` : ""}${chosen.length ? `\nMarked as chosen on the page now: ${chosen.map((l) => `"${l}"`).join(", ")}\n` : ""}
 What you have done so far:
 ${steps.length ? steps.map((s, i) => `${i + 1}. ${stepLine(s)}`).join("\n") : "nothing yet (the page has just opened, with nothing saved)"}
 ${changes ? `\nAfter your last step, the page now also shows:\n${changes.added.slice(0, 25).map((l) => `+ ${l.slice(0, 140)}`).join("\n") || "(nothing new)"}${changes.removed.length ? `\nand no longer shows:\n${changes.removed.slice(0, 12).map((l) => `- ${l.slice(0, 140)}`).join("\n")}` : ""}\n` : ""}
@@ -541,6 +562,36 @@ Take ONE step. Answer with ONE JSON object only, one of:
 ${req.kind === "content" ? CONTENT_HOW : BEHAVIOUR_HOW}`;
 };
 
+/** One call before a behaviour is explored: the steps a customer would take, so the tester follows a route. */
+export const planPrompt = (req: FeatureRequirement, outline: Outline): string => `A QA tester is about to check one requirement of a web app by using it in a browser. Write the plan they follow.
+
+Requirement: ${req.text}
+How to tell it works: ${req.accept}
+
+What is on the page when it opens (number, kind, name):
+${outline.items.slice(0, 60).map(describeItem).join("\n") || "(nothing)"}
+
+The page's text (start):
+${outline.text.replace(/\n{2,}/g, "\n").slice(0, 1200)}
+
+Write 3 to 10 short steps, in the order a customer would take them, using the names on the page where you can
+("Click Book this on Initial Assessment", "Choose a date with free times", "Fill Phone with 082 123 4567"). Fill every
+field a form needs with realistic values. If the requirement is about something being kept, refused or cancelled, first
+make the thing (a booking, an order), then do what tests it. End with what to check, in words the page would show.
+
+JSON only: {"plan": ["step", "step", "..."]}`;
+
+export const parsePlan = (reply: string): string[] => {
+  const json = firstObject(reply);
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json) as { plan?: unknown };
+    return Array.isArray(parsed.plan) ? parsed.plan.map((p) => String(p).replace(/\s+/g, " ").trim().slice(0, 160)).filter(Boolean).slice(0, 10) : [];
+  } catch {
+    return [];
+  }
+};
+
 /** A content requirement is about what the page says: read, check a few words, decide. */
 const CONTENT_HOW = `How to test (this requirement is CONTENT: what the page says, not something to do):
 - Read the page's text above. If a section is hidden behind a button or tab, click it once.
@@ -552,6 +603,11 @@ const CONTENT_HOW = `How to test (this requirement is CONTENT: what the page say
 /** A behaviour has to be done and seen to happen; words that were there all along prove nothing. */
 const BEHAVIOUR_HOW = `How to test (this requirement is BEHAVIOUR: something the app must do):
 - Do what a customer would do (fill fields with realistic values, press the buttons), then check what the page now shows.
+- Buttons and links are clicked; only a textbox is filled and only a select is selected. If there is no textbox for
+  what you need yet, click what opens the form (a "Book" button, a time, a service) first.
+- A choice the app marks as chosen shows as a line "Selected: <name>"; check that line to show a choice took.
+- If the page says nothing is available or nothing happened, change a choice (another date, time or option) instead
+  of repeating the same click.
 - A check passes only on words the page shows; use short, exact words you expect (a name, a time, a message), and
   "within" to look in one region. Words that were on the page before you did anything prove nothing.
 - To test that something is kept, reload and check it is still shown. To test that something is refused, try it and
@@ -660,12 +716,23 @@ export const explore = async (
   let calls = 0;
   let unreadable = 0;
   let refusedWorks = 0;
-  for (let turn = 0; turn < maxSteps + 6 && steps.length < maxSteps; turn++) {
+  // A behaviour is a route (open the form, choose, fill, confirm, then check): planned once, so the tester follows
+  // it instead of wandering. On 3 December, unplanned, it clicked "Book this" 15 times on a day with nothing free.
+  let plan: string[] = [];
+  if (req.kind === "behaviour" && spend()) {
+    calls++;
+    try {
+      plan = parsePlan(await ask(planPrompt(req, outline), { maxTokens: REPLY_TOKENS }));
+    } catch (error) {
+      if (error instanceof GameModeOnError) throw error;
+    }
+  }
+  for (let turn = 0; turn < maxSteps + 8 && steps.length < maxSteps; turn++) {
     if (!spend()) return { steps, said: null, why: "the run's budget of tester calls ran out", calls, stop: "budget" };
     calls++;
     let reply: string;
     try {
-      reply = await ask(testerPrompt(brief, req, steps, outline, changes, note), { maxTokens: REPLY_TOKENS });
+      reply = await ask(testerPrompt(brief, req, steps, outline, changes, note, plan), { maxTokens: REPLY_TOKENS });
     } catch (error) {
       if (error instanceof GameModeOnError) throw error;
       return { steps, said: null, why: `the tester model could not be asked: ${(error as Error)?.message ?? error}`, calls, stop: "error" };
@@ -688,11 +755,21 @@ export const explore = async (
       }
       return { steps, said, why: String(move.why ?? "").slice(0, 300), calls, stop: "verdict" };
     }
-    // The same click or entry three times running goes nowhere: the tester is told to try something else.
     const targetItem = move.target !== undefined ? outline.items.find((i) => i.n === Number(move.target)) : undefined;
-    const same = (s: JourneyStep) => s.action === move.action && s.value === (move.action === "click" ? undefined : String(move.value ?? "")) && !!targetItem && !!s.target && s.target.kind === targetItem.kind && s.target.name === targetItem.name && s.target.nth === targetItem.nth;
-    if (move.action !== "check" && move.action !== "reload" && steps.length >= 2 && steps.slice(-2).every(same)) {
-      note = "You have done that same step three times. Try something else, or answer done.";
+    // Only a textbox takes typing and only a list takes a choice: "fill link Book now" cost a step and said nothing
+    // (3 December, seven times in one journey). Refused before it is a step, with what the page does offer.
+    if (targetItem && ((move.action === "fill" && targetItem.kind !== "textbox") || (move.action === "select" && targetItem.kind !== "select"))) {
+      const want = move.action === "fill" ? "textbox" : "select";
+      const offered = outline.items.filter((i) => i.kind === want).map((i) => `[${i.n}] "${i.name}"`).slice(0, 12);
+      note = `[${targetItem.n}] is a ${targetItem.kind}: it can only be clicked. ${offered.length ? `The ${want === "textbox" ? "fields you can fill" : "lists you can choose from"} now: ${offered.join(", ")}.` : `There is no ${want} on the page now: click what opens the form (a service, a date, a time, a Book button) first.`}`;
+      continue;
+    }
+    // The same control (by name: a page has many "Book this") three times while the page did not change goes
+    // nowhere: the tester is told to change a choice instead.
+    const sameControl = (s: JourneyStep) => s.action === move.action && s.value === (move.action === "click" ? undefined : String(move.value ?? "")) && !!targetItem && !!s.target && s.target.kind === targetItem.kind && s.target.name === targetItem.name;
+    const recent = steps.slice(-4).filter(sameControl);
+    if (move.action !== "check" && move.action !== "reload" && recent.length >= 2 && !(recent[recent.length - 1].added?.length)) {
+      note = `You have used "${targetItem?.name.slice(0, 60)}" ${recent.length} times and the page did not change. Do something else: another date, time, option or field, or the next step of your plan.`;
       continue;
     }
     const step: JourneyStep = { action: move.action };
@@ -785,20 +862,31 @@ export const parseSkeptic = (reply: string): { shown: boolean; why: string } | n
 export const runFeatureCheck = async (options: RunOptions): Promise<FeatureReport | null> => {
   const started = Date.now();
   const log = options.log ?? (() => undefined);
-  const page = await FeaturePage.open(options.distDir);
+  let page = await FeaturePage.open(options.distDir);
   if (!page) return null;
   const maxSteps = options.maxStepsPerRequirement ?? 18;
   const contentSteps = Math.min(maxSteps, options.maxContentSteps ?? 8);
   // Enough for every requirement to use all its steps and a second reader (plus the turns a refused or unreadable
   // answer costs): a fixed 150 left the last three of a 13-requirement spec untested (3 December).
-  const fullRun = options.spec.requirements.reduce((sum, r) => sum + (r.kind === "look" ? 1 : (r.kind === "content" ? contentSteps : maxSteps) + 8), 0);
+  const fullRun = options.spec.requirements.reduce((sum, r) => sum + (r.kind === "look" ? 1 : (r.kind === "content" ? contentSteps : maxSteps) + 10), 0);
   let left = options.budget ?? fullRun;
-  const spend = () => left-- > 0;
+  // Every model call is spent here, so the count holds when a requirement is cut short by the browser.
+  let modelCalls = 0;
+  const spend = () => {
+    if (left <= 0) return false;
+    left--;
+    modelCalls++;
+    return true;
+  };
   const results: FeatureResult[] = [];
   const errors: string[] = [];
-  let modelCalls = 0;
   try {
     for (const req of options.spec.requirements) {
+      if (!page) {
+        results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why: "the browser could not be opened again" });
+        continue;
+      }
+      try {
       const base = { id: req.id, text: req.text, kind: req.kind, severity: req.severity };
       if (req.kind === "look") {
         const looks = options.looks;
@@ -811,7 +899,6 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
         if (wantsColour && spend()) {
           await page.fresh();
           palette = (await page.palette()) ?? [];
-          modelCalls++;
           try {
             colour = parseSkeptic(await options.ask(colourPrompt(req, palette), { maxTokens: REPLY_TOKENS }));
           } catch (error) {
@@ -842,13 +929,11 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
         log(`${req.id}: the recorded journey no longer passes; exploring again`);
       }
       const run = await explore(page, options.brief, req, options.ask, req.kind === "content" ? contentSteps : maxSteps, spend);
-      modelCalls += run.calls;
       // The tester's verdict, or the step limit, is a verdict on the app; a run that could not be tried is not.
       const judged = judgeJourney(run.steps, run.said);
       let status: FeatureStatus = run.stop === "verdict" || run.stop === "steps" || judged === "verified" ? judged : "untested";
       let why = run.why || (status === "verified" ? "a check after the customer's steps showed it" : "");
       if (status === "verified" && spend()) {
-        modelCalls++;
         let verdict: { shown: boolean; why: string } | null = null;
         try {
           verdict = parseSkeptic(await options.ask(skepticPrompt(req, run.steps), { maxTokens: REPLY_TOKENS }));
@@ -869,10 +954,21 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
         why
       });
       log(`${req.id} ${status}: ${why}`);
+      } catch (error) {
+        if (error instanceof GameModeOnError) throw error;
+        // A page that stopped answering (on 4 December, once, under a busy PC) is not a verdict on this requirement,
+        // and must not end the run: it is untested, and the next requirement gets a fresh browser.
+        const why = `the browser stopped answering while it was tried: ${(error as Error)?.message ?? error}`;
+        results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why });
+        log(`${req.id} untested: ${why}`);
+        errors.push(...page.errors, why);
+        await page.close().catch(() => undefined);
+        page = await FeaturePage.open(options.distDir).catch(() => null);
+      }
     }
-    errors.push(...page.errors);
+    if (page) errors.push(...page.errors);
   } finally {
-    await page.close();
+    await page?.close();
   }
   const musts = results.filter((r) => r.severity === "must");
   const count = (s: FeatureStatus) => musts.filter((r) => r.status === s).length;
