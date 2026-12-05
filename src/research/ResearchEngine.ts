@@ -443,7 +443,10 @@ Rules: no title heading; use ONLY the findings; keep citation numbers exactly as
         ResearchStore.markQuestionExplored(question.id);
       }
 
-      await this.maybeRefreshDocuments(id, cycle);
+      // Not once the topic is paused: the summary and study guide are the longest generations research makes, and
+      // on 3 December fifteen paused topics went on writing them, holding the model for about two hours after the
+      // pause. Asking for documents by hand (POST .../documents) still regenerates them.
+      if (this.stillRunning(id)) await this.maybeRefreshDocuments(id, cycle);
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
       Logger.warn("Research cycle failed", { topicId: id, cycle, error });

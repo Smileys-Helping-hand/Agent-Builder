@@ -720,14 +720,18 @@ export const BuildService = {
 
     orchestrator.on("iteration-started", ({ iteration }: { iteration: number }) => {
       scope.phase = `${STAGE_WORDS.running} (pass ${iteration})`;
-      const begun = patch(buildId, { iterations: iteration, stage: "running", repairAttempt: null, stageSince: now(), passSince: now() });
+      const held = BuildGate.reason(buildId) === "paused";
+      const begun = patch(buildId, { iterations: iteration, stage: held ? "paused" : "running", repairAttempt: null, ...(held ? {} : { stageSince: now() }), passSince: now() });
       if (begun) buildEvents.emit("stage", begun);
       log(buildId, "pass", `Pass ${iteration} started`);
     });
 
     orchestrator.on("iteration-status", ({ iteration, status: stage, attempt }: { iteration: number; status: string; attempt?: number }) => {
       scope.phase = `${STAGE_WORDS[stage] ?? stage} (pass ${iteration}${stage === "repairing" && attempt ? `, attempt ${attempt}` : ""})`;
-      const staged = patch(buildId, { stage, repairAttempt: attempt ?? null, stageSince: now() });
+      // A paused build stays "paused": the call that was already under way still reports its stage when it ends, and
+      // on 3 December that turned a paused build's stage back to "writing".
+      const held = BuildGate.reason(buildId) === "paused";
+      const staged = patch(buildId, { stage: held ? "paused" : stage, repairAttempt: attempt ?? null, ...(held ? {} : { stageSince: now() }) });
       // Lets anything following a build (the order pipeline, the Hub) see it move within a pass.
       if (staged) buildEvents.emit("stage", staged);
       if (stage === "repairing") {
