@@ -662,6 +662,8 @@ export interface RunOptions {
   maxContentSteps?: number;
   /** Model calls for the whole run; requirements left when it runs out stay untested. */
   budget?: number;
+  /** Waits before each try at opening a fresh browser after one stopped answering (default 10 s, 30 s, 60 s). */
+  reopenWaitsMs?: number[];
   log?: (line: string) => void;
 }
 
@@ -816,6 +818,13 @@ export const explore = async (
     history.push(snapshotOf(outline));
     changes = step.action === "check" ? null : textChanges(before, outline.text);
     if (changes) step.added = changes.added.slice(0, 6).map((l) => l.slice(0, 120));
+    // What a step made appear is the evidence a behaviour needs, and the tester was not using it: on 4 December the
+    // first click added "Selected: Thandi Mokoena" and it clicked on for 17 steps without checking it. It is handed
+    // the check to make; the check still has to pass as evidence and the second reader still judges it.
+    const fresh = changes?.added.map((l) => l.trim()).filter((l) => l.length >= 3 && l.length <= 120).slice(0, 3) ?? [];
+    if (req.kind === "behaviour" && step.action !== "check" && step.ok && fresh.length && !note) {
+      note = `Your last step made the page show something new: ${fresh.map((l) => `"${l}"`).join(", ")}. If that is how to tell it works (or a part of it), check it now: {"action":"check","text":${JSON.stringify(fresh[0])}}. If it is not, take the next step of your plan.`;
+    }
   }
   return { steps, said: null, why: `stopped after ${maxSteps} steps without a verdict`, calls, stop: "steps" };
 };
@@ -880,13 +889,17 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
   };
   const results: FeatureResult[] = [];
   const errors: string[] = [];
-  try {
-    for (const req of options.spec.requirements) {
-      if (!page) {
-        results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why: "the browser could not be opened again" });
-        continue;
-      }
-      try {
+  // A browser that stopped answering is opened again, with time for the PC to recover: on 4 December a fresh one
+  // also failed to start straight after a stall, and every requirement after it went untested.
+  const reopen = async (): Promise<FeaturePage | null> => {
+    for (const wait of options.reopenWaitsMs ?? [10_000, 30_000, 60_000]) {
+      await sleep(wait);
+      const next = await FeaturePage.open(options.distDir).catch(() => null);
+      if (next) return next;
+    }
+    return null;
+  };
+  const checkOne = async (page: FeaturePage, req: FeatureRequirement): Promise<void> => {
       const base = { id: req.id, text: req.text, kind: req.kind, severity: req.severity };
       if (req.kind === "look") {
         const looks = options.looks;
@@ -916,7 +929,7 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
           .join("; ");
         results.push({ ...base, status, method: looks || colour ? "looks check" : "not tried", confidence: status === "verified" ? "medium" : "low", steps: [], why });
         log(`${req.id} ${status}: ${why}`);
-        continue;
+        return;
       }
       const known = options.journeys?.[requirementKey(req)];
       if (known) {
@@ -924,7 +937,7 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
         if (judgeJourney(steps, "works") === "verified" && steps.length === known.steps.length) {
           results.push({ ...base, status: "verified", method: "replayed journey", confidence: "high", steps, why: "the journey that showed it working before still does" });
           log(`${req.id} verified (replayed)`);
-          continue;
+          return;
         }
         log(`${req.id}: the recorded journey no longer passes; exploring again`);
       }
@@ -954,16 +967,33 @@ export const runFeatureCheck = async (options: RunOptions): Promise<FeatureRepor
         why
       });
       log(`${req.id} ${status}: ${why}`);
-      } catch (error) {
-        if (error instanceof GameModeOnError) throw error;
-        // A page that stopped answering (on 4 December, once, under a busy PC) is not a verdict on this requirement,
-        // and must not end the run: it is untested, and the next requirement gets a fresh browser.
-        const why = `the browser stopped answering while it was tried: ${(error as Error)?.message ?? error}`;
-        results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why });
-        log(`${req.id} untested: ${why}`);
-        errors.push(...page.errors, why);
-        await page.close().catch(() => undefined);
-        page = await FeaturePage.open(options.distDir).catch(() => null);
+  };
+  try {
+    for (const req of options.spec.requirements) {
+      // A page that stopped answering (4 December, twice, under a busy PC) is not a verdict on this requirement and
+      // must not end the run: it is tried once more in a fresh browser, then it is untested and the run goes on.
+      for (let attempt = 1; ; attempt++) {
+        if (!page) page = await reopen();
+        if (!page) {
+          results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why: "the browser could not be opened again" });
+          break;
+        }
+        try {
+          await checkOne(page, req);
+          break;
+        } catch (error) {
+          if (error instanceof GameModeOnError) throw error;
+          const why = `the browser stopped answering while it was tried: ${(error as Error)?.message ?? error}`;
+          errors.push(...page.errors, why);
+          await page.close().catch(() => undefined);
+          page = null;
+          if (attempt >= 2) {
+            results.push({ id: req.id, text: req.text, kind: req.kind, severity: req.severity, status: "untested", method: "not tried", confidence: "low", steps: [], why });
+            log(`${req.id} untested: ${why}`);
+            break;
+          }
+          log(`${req.id}: ${why}; trying it again in a fresh browser`);
+        }
       }
     }
     if (page) errors.push(...page.errors);

@@ -369,6 +369,11 @@ check(
     choosePrompts.some((p) => /Your plan \(follow it in order/.test(p) && /1\. Click Thandi Mokoena/.test(p)),
   `${chose?.results[0].status} ${JSON.stringify(choseSteps.map((s) => [s.action, s.text ?? s.target?.name, s.ok, s.evidence]))}`
 );
+check(
+  "after a click that makes something new show, the tester is handed the check to make",
+  choosePrompts.some((p) => /Your last step made the page show something new: .*"Selected: Thandi Mokoena".*check it now: \{"action":"check","text":"Selected: Thandi Mokoena"\}/.test(p)),
+  choosePrompts.filter((p) => /something new/.test(p)).map((p) => /Your last step made[^\n]*/.exec(p)?.[0]).join(" | ") || "(no prompt carried it)"
+);
 const already = await runFeatureCheck({
   distDir: choiceDir,
   brief,
@@ -384,10 +389,13 @@ const hangDir = site(
 );
 const freezeReq = { id: "R1", text: "Pressing Freeze shows a message", kind: "behaviour" as const, severity: "must" as const, accept: "press Freeze, a message appears" };
 const hoursReq = { id: "R2", text: "Shows the opening days", kind: "content" as const, severity: "must" as const, accept: "the page says Monday to Saturday" };
+const hungLog: string[] = [];
 const hung = await runFeatureCheck({
   distDir: hangDir,
   brief,
   spec: { ...spec, requirements: [freezeReq, hoursReq] },
+  reopenWaitsMs: [0],
+  log: (line) => hungLog.push(line),
   ask: async (p) => {
     if (/^A tester says/.test(p)) return '{"shown":true}';
     if (/^A QA tester/.test(p)) return '{"plan":["Click Freeze"]}';
@@ -396,9 +404,9 @@ const hung = await runFeatureCheck({
   }
 });
 check(
-  "a page that stops answering leaves that requirement untested (not failed), and the next one is still checked in a fresh browser",
-  hung?.results[0].status === "untested" && /stopped answering/.test(hung.results[0].why) && hung.results[1].status === "verified" && !hung.passed,
-  JSON.stringify(hung?.results.map((r) => [r.id, r.status, r.why.slice(0, 80)]))
+  "a page that stops answering is tried once more in a fresh browser, then left untested (not failed), and the next one is still checked",
+  hung?.results[0].status === "untested" && /stopped answering/.test(hung.results[0].why) && hungLog.filter((l) => /trying it again in a fresh browser/.test(l)).length === 1 && hung.results[1].status === "verified" && !hung.passed,
+  JSON.stringify(hung?.results.map((r) => [r.id, r.status, r.why.slice(0, 80)])) + " " + hungLog.join(" | ").slice(0, 300)
 );
 const wrongPrice = await runFeatureCheck({
   distDir: pricesDir,
