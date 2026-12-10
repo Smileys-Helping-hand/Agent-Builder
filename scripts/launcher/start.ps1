@@ -716,10 +716,21 @@ try {
     Set-LauncherStep "Stopped"
     if (-not $Daemon) {
         if (-not $Quiet) { Write-Host "  Stopping..." -ForegroundColor Gray }
-        foreach ($id in @($started.tunnel, $started.api, $started.ollama, $started.jarvis, $started.jarvisAgent, $started.jarvisBridge)) {
+        # The full stop (stop.ps1): the builder with everything it started (headless browsers, previews, tests), lab
+        # VMs, the image engine, and the loaded model's memory. Its own hidden process, because a closed window gives
+        # this one about 5 s and the stop can take longer; given a moment to see the builder's process tree whole
+        # before anything here stops part of it.
+        $stopScript = Join-Path $PSScriptRoot "stop.ps1"
+        Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ErrorAction SilentlyContinue `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$stopScript`" -KeepLauncher -Quiet -By `"the launcher (closed)`""
+        Start-Sleep -Seconds 3
+        foreach ($id in @($started.tunnel, $started.api, $started.jarvis, $started.jarvisAgent, $started.jarvisBridge)) {
             if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         }
-        # The builder runs under a cmd wrapper, so stop the node process it spawned.
+        # A model server this launcher started, with its runners: llama-server holds the model's memory and outlived
+        # a stopped ollama.exe.
+        if ($started.ollama) { & taskkill.exe /PID $started.ollama /T /F 2>$null | Out-Null }
+        # The builder runs under a cmd wrapper, so stop the node process it spawned (if the full stop has not).
         Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -like "*src/server/server.ts*" } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

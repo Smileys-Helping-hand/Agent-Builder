@@ -62,11 +62,34 @@ export const ollamaServerEnv = (): Record<string, string> => ({
   OLLAMA_MAX_LOADED_MODELS: process.env.OLLAMA_MAX_LOADED_MODELS?.trim() || "1"
 });
 
-/** Start the model server, detached, with the server settings above. */
+/**
+ * Start a program that outlives its caller, with a console that exists but is hidden.
+ *
+ * Not spawn(..., { detached: true }): on Windows that starts it with no console at all (DETACHED_PROCESS, which
+ * also makes Windows ignore "no window"), and every console program it starts in turn then gets a new, visible
+ * console window. For Ollama that is a window per GPU probe and per model load (llama-server), popping up over
+ * whatever is on screen (caught on 10 December). Start-Process -WindowStyle Hidden gives it a hidden console that
+ * its helpers share, as the launcher has always started it.
+ */
+export const spawnHidden = (file: string, args: string[], extraEnv: Record<string, string> = {}, cwd?: string): void => {
+  const env = { ...process.env, ...extraEnv };
+  if (process.platform !== "win32") {
+    spawn(file, args, { detached: true, stdio: "ignore", env, cwd }).unref();
+    return;
+  }
+  const quote = (text: string) => `'${text.replace(/'/g, "''")}'`;
+  // Start-Process joins its arguments with spaces, unquoted: one with a space in it is quoted here.
+  const argList = args.map((arg) => quote(/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(",");
+  const command = `Start-Process -FilePath ${quote(file)}${args.length ? ` -ArgumentList ${argList}` : ""} -WindowStyle Hidden${cwd ? ` -WorkingDirectory ${quote(cwd)}` : ""}`;
+  // The settings reach it through this PowerShell's environment, which it inherits. PowerShell itself is not
+  // detached (with no console it started nothing, tested 10 December); it exits at once, and what it started is
+  // not tied to this process, so it outlives it.
+  spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { stdio: "ignore", windowsHide: true, env }).unref();
+};
+
+/** Start the model server, outliving whatever asked for it, hidden, with the server settings above. */
 export const spawnOllama = (binary: string): void => {
-  // Detached: it must outlive whatever asked for it.
-  const child = spawn(binary, ["serve"], { detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, ...ollamaServerEnv() } });
-  child.unref();
+  spawnHidden(binary, ["serve"], ollamaServerEnv(), path.dirname(binary));
 };
 
 /** Which models are loaded, and how much of each sits on the GPU versus in RAM. */

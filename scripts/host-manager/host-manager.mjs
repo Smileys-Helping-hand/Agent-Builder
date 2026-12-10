@@ -154,6 +154,20 @@ function launch(file, args, cwd, extraEnv = {}) {
   return child.pid;
 }
 
+/**
+ * Starts a console program outliving this service, with a console that exists but is hidden. launch() starts it
+ * with no console at all (detached), and then every console program it starts gets its own visible window: for
+ * Ollama, a window per GPU probe and per model load (caught on 10 December). Start-Process -WindowStyle Hidden
+ * gives it a hidden console its helpers share. Same as spawnHidden in src/utils/Ollama.ts.
+ */
+function launchHidden(file, args, cwd, extraEnv = {}) {
+  if (process.platform !== 'win32') return launch(file, args, cwd, extraEnv);
+  const quote = (text) => `'${String(text).replace(/'/g, "''")}'`;
+  const argList = args.map((arg) => quote(/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(',');
+  const command = `Start-Process -FilePath ${quote(file)}${args.length ? ` -ArgumentList ${argList}` : ''} -WindowStyle Hidden${cwd ? ` -WorkingDirectory ${quote(cwd)}` : ''}`;
+  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command], { stdio: 'ignore', windowsHide: true, env: { ...process.env, ...extraEnv } }).unref();
+}
+
 /* ─── holds: things switched off on purpose stay off ─── */
 
 const holds = () => readJson(HOLDS_FILE, {});
@@ -270,17 +284,23 @@ const SERVICES = [
     },
     async stop(ctx) {
       setHold('agent-builder', true);
-      // The launcher first (so it does not restart the builder), then what it runs for the builder.
-      // Jarvis and the model server are shared and stay; so does SaveState's tunnel.
-      const pids = readJson(path.join(DATA, 'launcher-pids.json'), {});
+      // The same full stop as the Stop Agent Builder shortcut (scripts/launcher/stop.ps1): the launcher, the
+      // builder with everything it started (headless browsers, previews, tests), lab VMs, the image engine, its
+      // tunnel, and the loaded model's memory. Jarvis and the model server itself stay; so does SaveState's tunnel.
+      // Until 10 December this stopped only the server process, and what it had started outlived it.
+      const script = path.join(REPO, 'scripts', 'launcher', 'stop.ps1');
+      if (fs.existsSync(script)) {
+        // A restart comes straight back: the model, lab VMs and image engine stay for it.
+        const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Quiet', '-By', 'Host Manager', ...(ctx.action === 'restart' ? ['-Restart'] : [])];
+        await run('powershell.exe', args, { windowsHide: true, timeout: 120_000 }).catch(() => undefined);
+        return;
+      }
       const targets = ctx.procs.filter(
         (p) =>
           (/powershell/i.test(p.name) && p.cmd.includes('scripts\\launcher\\start.ps1')) ||
           (/node/i.test(p.name) && (p.cmd.includes('src/server/server.ts') || p.cmd.includes('dist/bundle/server.js') || p.cmd.includes('jarvis-peer-bridge'))),
       );
-      await kill(targets.map((p) => p.pid));
-      const tunnel = ctx.procs.find((p) => p.pid === Number(pids.tunnel) && /cloudflared/i.test(p.name) && !p.cmd.includes('NexusEmuHost'));
-      if (tunnel) await kill([tunnel.pid]);
+      await kill(targets.map((p) => p.pid), true);
     },
   },
   {
@@ -303,7 +323,7 @@ const SERVICES = [
       setHold('model-server', false);
       const exe = ollamaExe();
       if (!exe) throw new Error('Ollama is not installed.');
-      launch(exe, ['serve'], path.dirname(exe), {
+      launchHidden(exe, ['serve'], path.dirname(exe), {
         OLLAMA_CONTEXT_LENGTH: env.OLLAMA_NUM_CTX || '16384',
         OLLAMA_FLASH_ATTENTION: env.OLLAMA_FLASH_ATTENTION === 'false' ? '0' : '1',
         OLLAMA_KV_CACHE_TYPE: env.OLLAMA_KV_CACHE_TYPE || 'q8_0',
@@ -312,7 +332,8 @@ const SERVICES = [
     },
     async stop(ctx) {
       setHold('model-server', true);
-      await kill(ctx.procs.filter((p) => /^ollama/i.test(p.name)).map((p) => p.pid));
+      // Its runners too: llama-server holds the loaded model (10-15 GB for a 14b) and outlived a stopped Ollama.
+      await kill(ctx.procs.filter((p) => /^(ollama|llama-server|ollama_llama_server)/i.test(p.name)).map((p) => p.pid), true);
     },
   },
   {
@@ -488,7 +509,7 @@ async function act(id, action, by = 'someone') {
   busy.set(id, action === 'stop' ? 'stopping' : action === 'start' ? 'starting' : 'restarting');
   try {
     const ctx = { procs: await processes(), holds: holds() };
-    if (action === 'stop' || action === 'restart') await service.stop(ctx);
+    if (action === 'stop' || action === 'restart') await service.stop({ ...ctx, action });
     if (action === 'restart') await sleep(3000);
     if (action === 'start' || action === 'restart') await service.start({ procs: await processes(), holds: holds() });
     const verb = action === 'stop' ? (id === 'savestate' ? 'switched off' : 'stopped') : action === 'start' ? (id === 'savestate' ? 'switched on' : 'started') : 'restarted';

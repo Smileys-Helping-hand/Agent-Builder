@@ -23,7 +23,7 @@ import { EcosystemStore } from "../ecosystem/EcosystemStore.js";
 import { GitHubClient } from "../ecosystem/GitHubClient.js";
 import { JarvisClient } from "../integrations/JarvisClient.js";
 import { Logger } from "../utils/Logger.js";
-import { OLLAMA_URL, checkOllama, ollamaBinary, spawnOllama } from "../utils/Ollama.js";
+import { OLLAMA_URL, checkOllama, ollamaBinary, spawnHidden, spawnOllama } from "../utils/Ollama.js";
 import { ResearchEngine } from "../research/ResearchEngine.js";
 import { ResearchStore } from "../research/ResearchStore.js";
 import { SystemResourceService, type SystemMetrics } from "../utils/SystemResourceService.js";
@@ -464,8 +464,19 @@ export const registerServiceRoutes = (app: Express) => {
     }
     Logger.log("Shutdown requested from the remote app");
     res.json({ ok: true, message: "Shutting down. Start it again from the PC with Start Agent Builder." });
-    // Let the response flush before the process goes away.
-    setTimeout(() => process.exit(0), 400);
+    // The full stop (scripts/launcher/stop.ps1): the launcher too, or its watchdog starts the builder again, and
+    // what the builder started, and the loaded model's memory. Until 10 December this only exited: the launcher
+    // restarted it, and its headless browsers and previews outlived it. Started through Start-Process, so the stop
+    // is not a child of the process it stops (a detached PowerShell started nothing at all, tested 10 December).
+    const stopScript = path.join(process.cwd(), "scripts", "launcher", "stop.ps1");
+    if (process.platform === "win32" && fs.existsSync(stopScript)) {
+      spawnHidden("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", stopScript, "-Quiet", "-By", "the app"]);
+      // If the stop could not reach this process, it still goes.
+      setTimeout(() => process.exit(0), 30_000);
+    } else {
+      // Let the response flush before the process goes away.
+      setTimeout(() => process.exit(0), 400);
+    }
   });
 
   app.post("/api/services/toggle", authenticateAgent("execute"), async (req: Request, res: Response) => {
