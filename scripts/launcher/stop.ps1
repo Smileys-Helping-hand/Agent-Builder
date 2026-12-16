@@ -18,14 +18,19 @@ Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
         Write-Host "  Builder stopped" -ForegroundColor Gray
     }
 
-# The Jarvis bridge belongs to the builder (Jarvis himself is left running).
-Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-    Where-Object { $_.CommandLine -like "*jarvis-peer-bridge*" } |
-    ForEach-Object {
-        Stop-Process -Id $_.ProcessId -Force
-        $stopped++
-        Write-Host "  Jarvis bridge stopped" -ForegroundColor Gray
-    }
+# Jarvis's bridge runs on its own and is left running, like Jarvis himself: through
+# it Jarvis still reaches this PC's model while the builder is stopped. Pass
+# -IncludeBridge to stop it too (the Host Manager starts it again unless it is
+# also switched off there).
+if ($args -contains "-IncludeBridge") {
+    Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+        Where-Object { $_.CommandLine -like "*jarvis-peer-bridge*" } |
+        ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force
+            $stopped++
+            Write-Host "  Jarvis bridge stopped" -ForegroundColor Gray
+        }
+}
 
 # The packaged sidecar, if the desktop app was running.
 Get-Process -Name "agent-builder-api" | ForEach-Object {

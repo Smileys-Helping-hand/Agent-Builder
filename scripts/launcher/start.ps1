@@ -47,6 +47,29 @@ function Limit-Log($path) {
     if ($item -and $item.Length -gt 5MB) { Move-Item $path "$path.old" -Force -ErrorAction SilentlyContinue }
 }
 
+# Ollama's output, so a model server that dies leaves a trace. "ollama serve"
+# started bare wrote nowhere: on 2026-12-16 it exited 12-24 s after every start
+# and nothing recorded why. It goes where Ollama's own app keeps it
+# (%LOCALAPPDATA%\Ollama\server.log, which Jarvis's bridge can read); over 5 MB
+# at a start it becomes server-1.log, as Ollama's app names its old logs.
+function Start-OllamaLogged($exe) {
+    $logDir = Join-Path $env:LOCALAPPDATA "Ollama"
+    New-Item -ItemType Directory -Force -Path $logDir -ErrorAction SilentlyContinue | Out-Null
+    $log = Join-Path $logDir "server.log"
+    $item = Get-Item $log -ErrorAction SilentlyContinue
+    if ($item -and $item.Length -gt 5MB) { Move-Item $log (Join-Path $logDir "server-1.log") -Force -ErrorAction SilentlyContinue }
+    Add-Content -Path $log -Value ("`n==== ollama serve started by the launcher {0} ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss")) -Encoding ascii -ErrorAction SilentlyContinue
+    $wrapper = Start-Process -FilePath "cmd.exe" -ArgumentList "/s /c `"`"$exe`" serve >> `"$log`" 2>&1`"" -WindowStyle Hidden -PassThru
+    # The launcher stops what it started by process id: hand back Ollama's own id, not cmd's.
+    for ($i = 0; $i -lt 20; $i++) {
+        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($wrapper.Id)" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "ollama*" } | Select-Object -First 1
+        if ($child) { return $child.ProcessId }
+        Start-Sleep -Milliseconds 250
+    }
+    return $wrapper.Id
+}
+
 # First, so a start that goes wrong later still shows it happened.
 Write-LauncherLog "Launcher starting"
 
@@ -116,7 +139,7 @@ function Test-GameMode {
     try { return [bool]((Get-Content $gameModeFile -Raw | ConvertFrom-Json).on) } catch { return $false }
 }
 
-$started = @{ api = $null; ollama = $null; tunnel = $null; jarvis = $null; jarvisAgent = $null; jarvisBridge = $null }
+$started = @{ api = $null; ollama = $null; tunnel = $null; jarvis = $null; jarvisAgent = $null }
 
 function Write-Step($text) {
     if (-not $Quiet) { Write-Host "  $text" -ForegroundColor Gray }
@@ -259,8 +282,7 @@ if (Test-GameMode) {
 
     if ($ollama) {
         Write-Step "Starting the model server..."
-        $process = Start-Process -FilePath $ollama -ArgumentList "serve" -WindowStyle Hidden -PassThru
-        $started.ollama = $process.Id
+        $started.ollama = Start-OllamaLogged $ollama
         if (Wait-For "http://localhost:11434/api/tags" 60 "The model server") { Write-Good "Model server ready" }
     } else {
         Write-Host "  Ollama is not installed - install it from ollama.com, then run this again." -ForegroundColor Yellow
@@ -415,10 +437,34 @@ if ($hasJarvis -and (Test-Held "jarvis")) {
 # and brings back what he asks for and what he knows about you
 # (data/jarvis-digest.md). It runs from the builder's folder, so it reads the
 # builder's .env (JARVIS_CLOUD_URL, JARVIS_PEER_KEY, AGENT_BUILDER_AGENT_KEY).
+#
+# It runs on its own, not as part of the builder: closing this launcher or
+# stopping Agent Builder leaves it running (Jarvis still reaches the PC's model
+# then), and the Host Manager, started at logon, brings it back after a reboot.
+# It starts from the newest copy: the one it updated itself to
+# (data\jarvis-peer-bridge.next.mjs) or the one in Jarvis's checkout here,
+# whichever is newer. Starting the checkout's copy ran bridge 2 after a reboot.
 $bridgeScript = Join-Path $jarvisDir "scripts\jarvis-peer-bridge.mjs"
+$bridgeNext = Join-Path $dataDir "jarvis-peer-bridge.next.mjs"
 $bridgeLog = Join-Path $dataDir "jarvis-bridge.log"
 $envFile = Join-Path $repo ".env"
-$hasBridge = (Test-Path $bridgeScript) -and (Test-Path $envFile) -and (Select-String -Path $envFile -Pattern "^AGENT_BUILDER_AGENT_KEY=." -Quiet)
+
+function Get-BridgeVersion($file) {
+    if (-not (Test-Path $file)) { return 0 }
+    $m = Select-String -Path $file -Pattern "const BRIDGE_VERSION = '(\d+)'" | Select-Object -First 1
+    if ($m) { return [int]$m.Matches[0].Groups[1].Value }
+    return 0
+}
+
+function Get-NewestBridge {
+    $copies = @($bridgeNext, $bridgeScript) |
+        ForEach-Object { [pscustomobject]@{ File = $_; Version = (Get-BridgeVersion $_) } } |
+        Where-Object { $_.Version -gt 0 } |
+        Sort-Object Version -Descending
+    return @($copies)[0]
+}
+
+$hasBridge = ($null -ne (Get-NewestBridge)) -and (Test-Path $envFile) -and (Select-String -Path $envFile -Pattern "^AGENT_BUILDER_AGENT_KEY=." -Quiet)
 
 function Get-JarvisBridge {
     Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
@@ -426,21 +472,24 @@ function Get-JarvisBridge {
 }
 
 function Start-JarvisBridge {
-    Get-JarvisBridge | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # Already running (the Host Manager may have started it): leave it. It updates itself.
+    # Stopped on purpose in the Host Manager: leave it stopped.
+    if ((Get-JarvisBridge) -or (Test-Held "jarvis-bridge")) { return }
+    $copy = Get-NewestBridge
+    if (-not $copy) { return }
     Limit-Log $bridgeLog
-    Add-Content -Path $bridgeLog -Value ("`n==== started {0} ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss")) -Encoding ascii -ErrorAction SilentlyContinue
+    Add-Content -Path $bridgeLog -Value ("`n==== started {0} (bridge {1}) ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $copy.Version) -Encoding ascii -ErrorAction SilentlyContinue
     # A bridge that updates itself (v4+) runs under its keeper, which restarts it
     # on the newer copy Jarvis sends; an older one cannot, and runs bare.
-    $supervise = if (Select-String -Path $bridgeScript -Pattern "--supervise" -SimpleMatch -Quiet) { " --supervise" } else { "" }
-    $process = Start-Process -FilePath "cmd.exe" `
-        -ArgumentList "/c node `"$bridgeScript`"$supervise >> `"$bridgeLog`" 2>&1" `
-        -WorkingDirectory $repo -WindowStyle Hidden -PassThru
-    return $process.Id
+    $supervise = if (Select-String -Path $copy.File -Pattern "--supervise" -SimpleMatch -Quiet) { " --supervise" } else { "" }
+    Start-Process -FilePath "cmd.exe" `
+        -ArgumentList "/c node `"$($copy.File)`"$supervise >> `"$bridgeLog`" 2>&1" `
+        -WorkingDirectory $repo -WindowStyle Hidden | Out-Null
 }
 
 if ($hasBridge) {
-    $started.jarvisBridge = Start-JarvisBridge
-    Write-Good "Jarvis bridge running (he learns from the builder)"
+    Start-JarvisBridge
+    Write-Good "Jarvis bridge running (he learns from the builder; it keeps running when the builder stops)"
 } elseif (Test-Path $bridgeScript) {
     Write-Step "Jarvis bridge not configured (no AGENT_BUILDER_AGENT_KEY in .env) - skipping."
 }
@@ -674,7 +723,7 @@ try {
             # The bridge is one small process; if it has gone, start it again.
             if ($hasBridge -and -not $jarvisUpdating -and -not (Get-JarvisBridge)) {
                 Write-LauncherLog "Jarvis bridge not running; starting it"
-                $started.jarvisBridge = Start-JarvisBridge
+                Start-JarvisBridge
             }
 
             # The model server: builds, repairs and research all need it.
@@ -686,8 +735,7 @@ try {
                     $ollamaMisses++
                     if ($ollamaMisses -ge 2) {
                         Write-LauncherLog "Model server not answering; starting it"
-                        $process = Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden -PassThru
-                        $started.ollama = $process.Id
+                        $started.ollama = Start-OllamaLogged $ollamaExe
                         $ollamaMisses = 0
                         if (Wait-For "http://localhost:11434/api/tags" 60 "The model server") { Write-LauncherLog "Model server back up" }
                     }
@@ -704,7 +752,8 @@ try {
     Set-LauncherStep "Stopped"
     if (-not $Daemon) {
         if (-not $Quiet) { Write-Host "  Stopping..." -ForegroundColor Gray }
-        foreach ($id in @($started.tunnel, $started.api, $started.ollama, $started.jarvis, $started.jarvisAgent, $started.jarvisBridge)) {
+        # Not Jarvis's bridge: it runs on its own, so Jarvis keeps reaching this PC's model.
+        foreach ($id in @($started.tunnel, $started.api, $started.ollama, $started.jarvis, $started.jarvisAgent)) {
             if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
         }
         # The builder runs under a cmd wrapper, so stop the node process it spawned.
@@ -712,7 +761,6 @@ try {
             Where-Object { $_.CommandLine -like "*src/server/server.ts*" } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         if ($hasJarvis) { Stop-JarvisProcesses }
-        Get-JarvisBridge | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Remove-Item $urlFile -ErrorAction SilentlyContinue
         Remove-Item $pidFile -ErrorAction SilentlyContinue
         if (-not $Quiet) { Write-Host "  Stopped." -ForegroundColor Gray }

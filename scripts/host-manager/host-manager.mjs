@@ -14,9 +14,12 @@
  *     give the PC its resources back) or on again;
  *   • tells Jarvis when something goes down, comes back, or is stuck starting,
  *     graded so he tells you (notice/warn) rather than guessing;
+ *   • keeps Jarvis's bridge running from its newest copy, whether or not
+ *     Agent Builder runs, and writes the model server's output to
+ *     %LOCALAPPDATA%\Ollama\server.log (capped at 5 MB, one old copy);
  *   • serves a dashboard (http://127.0.0.1:4100, and this PC's Tailscale
- *     address) and a JSON API for the Agent Builder app, Jarvis and, later,
- *     your own host app.
+ *     address, taken up again whenever it appears or changes) and a JSON API
+ *     for the Agent Builder app, Jarvis and, later, your own host app.
  *
  * Every request except the dashboard's empty shell needs HOST_MANAGER_KEY
  * (x-host-key or Authorization: Bearer). The key is made on first start and
@@ -147,11 +150,54 @@ async function kill(pids, tree = false) {
   }
 }
 
-/** Starts something detached and hidden, outliving this service. */
-function launch(file, args, cwd, extraEnv = {}) {
-  const child = spawn(file, args, { cwd, detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ...extraEnv } });
-  child.unref();
-  return child.pid;
+/** Starts something detached and hidden, outliving this service; its output appended to `logFile` if given. */
+function launch(file, args, cwd, extraEnv = {}, logFile = null) {
+  let out = 'ignore';
+  if (logFile) {
+    try {
+      out = fs.openSync(logFile, 'a');
+    } catch {
+      out = 'ignore';
+    }
+  }
+  try {
+    const child = spawn(file, args, { cwd, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: { ...process.env, ...extraEnv } });
+    child.unref();
+    return child.pid;
+  } finally {
+    if (typeof out === 'number') fs.closeSync(out);
+  }
+}
+
+/**
+ * A log that never grows without end: over `maxBytes` at start it becomes `<name>-1.log`
+ * (one old copy, the same naming Ollama's own app uses). A file another process
+ * still holds open cannot be renamed on Windows; then it is left as it is.
+ */
+function rotateLog(file, maxBytes = 5 * 1024 * 1024, to = file.replace(/\.log$/, '-1.log')) {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return;
+    fs.renameSync(file, to);
+  } catch {
+    /* missing, or in use */
+  }
+}
+
+/**
+ * Ollama's output, so a model server that dies leaves a trace. It goes where
+ * Ollama's own app keeps it (%LOCALAPPDATA%\Ollama\server.log), which Jarvis's
+ * bridge reads (`ollama.log`); `ollama serve` started bare wrote nowhere.
+ */
+const OLLAMA_LOG = path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Ollama', 'server.log');
+function ollamaLogFile() {
+  try {
+    fs.mkdirSync(path.dirname(OLLAMA_LOG), { recursive: true });
+    rotateLog(OLLAMA_LOG);
+    fs.appendFileSync(OLLAMA_LOG, `\n==== ollama serve started by the Host Manager ${new Date().toISOString()} ====\n`);
+    return OLLAMA_LOG;
+  } catch {
+    return null;
+  }
 }
 
 /* ─── holds: things switched off on purpose stay off ─── */
@@ -271,12 +317,12 @@ const SERVICES = [
     async stop(ctx) {
       setHold('agent-builder', true);
       // The launcher first (so it does not restart the builder), then what it runs for the builder.
-      // Jarvis and the model server are shared and stay; so does SaveState's tunnel.
+      // Jarvis, his bridge and the model server are shared and stay; so does SaveState's tunnel.
       const pids = readJson(path.join(DATA, 'launcher-pids.json'), {});
       const targets = ctx.procs.filter(
         (p) =>
           (/powershell/i.test(p.name) && p.cmd.includes('scripts\\launcher\\start.ps1')) ||
-          (/node/i.test(p.name) && (p.cmd.includes('src/server/server.ts') || p.cmd.includes('dist/bundle/server.js') || p.cmd.includes('jarvis-peer-bridge'))),
+          (/node/i.test(p.name) && (p.cmd.includes('src/server/server.ts') || p.cmd.includes('dist/bundle/server.js'))),
       );
       await kill(targets.map((p) => p.pid));
       const tunnel = ctx.procs.find((p) => p.pid === Number(pids.tunnel) && /cloudflared/i.test(p.name) && !p.cmd.includes('NexusEmuHost'));
@@ -303,12 +349,18 @@ const SERVICES = [
       setHold('model-server', false);
       const exe = ollamaExe();
       if (!exe) throw new Error('Ollama is not installed.');
-      launch(exe, ['serve'], path.dirname(exe), {
-        OLLAMA_CONTEXT_LENGTH: env.OLLAMA_NUM_CTX || '16384',
-        OLLAMA_FLASH_ATTENTION: env.OLLAMA_FLASH_ATTENTION === 'false' ? '0' : '1',
-        OLLAMA_KV_CACHE_TYPE: env.OLLAMA_KV_CACHE_TYPE || 'q8_0',
-        OLLAMA_MAX_LOADED_MODELS: env.OLLAMA_MAX_LOADED_MODELS || '1',
-      });
+      launch(
+        exe,
+        ['serve'],
+        path.dirname(exe),
+        {
+          OLLAMA_CONTEXT_LENGTH: env.OLLAMA_NUM_CTX || '16384',
+          OLLAMA_FLASH_ATTENTION: env.OLLAMA_FLASH_ATTENTION === 'false' ? '0' : '1',
+          OLLAMA_KV_CACHE_TYPE: env.OLLAMA_KV_CACHE_TYPE || 'q8_0',
+          OLLAMA_MAX_LOADED_MODELS: env.OLLAMA_MAX_LOADED_MODELS || '1',
+        },
+        ollamaLogFile(),
+      );
     },
     async stop(ctx) {
       setHold('model-server', true);
@@ -395,7 +447,79 @@ const SERVICES = [
       if (cfg?.rclone) await kill(ctx.procs.filter((p) => /rclone/i.test(p.name) && p.cmd.includes(' mount ')).map((p) => p.pid));
     },
   },
+  {
+    id: 'jarvis-bridge',
+    name: 'Jarvis bridge',
+    about: "How Jarvis reaches this PC's builder and model (jarvis-peer-bridge). It runs whether or not Agent Builder does.",
+    async probe(ctx) {
+      const running = ctx.procs.some(isBridgeProcess);
+      if (running) {
+        const info = await fetch(`http://127.0.0.1:${BRIDGE_LOCK_PORT}/`, { signal: AbortSignal.timeout(2000) })
+          .then((r) => r.json())
+          .catch(() => null);
+        return { state: 'up', detail: info?.version ? `Bridge ${info.version}${info.lastProblem ? ` - ${info.lastProblem}` : ''}` : 'Running' };
+      }
+      if (ctx.holds['jarvis-bridge']) return { state: 'stopped', detail: 'Stopped from the Host Manager' };
+      const script = newestBridge();
+      if (!script) return { state: 'down', detail: `No bridge script (${JARVIS_DIR}\\scripts)` };
+      if (!bridgeConfigured()) return { state: 'down', detail: 'Not set up (no AGENT_BUILDER_AGENT_KEY in .env)' };
+      return { state: 'down', detail: 'Not running' };
+    },
+    async start() {
+      setHold('jarvis-bridge', false);
+      startBridge();
+    },
+    async stop(ctx) {
+      setHold('jarvis-bridge', true);
+      await kill(ctx.procs.filter(isBridgeProcess).map((p) => p.pid));
+    },
+  },
 ];
+
+/* ─── Jarvis's bridge: always the newest copy, under its keeper ─── */
+
+// Its single-copy lock answers with its version (jarvis-peer-bridge.mjs, LOCK_PORT).
+const BRIDGE_LOCK_PORT = Number(env.JARVIS_PEER_LOCK_PORT) || 47913;
+const BRIDGE_LOG = path.join(DATA, 'jarvis-bridge.log');
+const isBridgeProcess = (p) => /node/i.test(p.name) && p.cmd.includes('jarvis-peer-bridge');
+const bridgeConfigured = () => Boolean((readEnv().AGENT_BUILDER_AGENT_KEY ?? '').trim());
+
+const bridgeVersion = (file) => {
+  try {
+    return Number(/const BRIDGE_VERSION = '(\d+)'/.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? 0);
+  } catch {
+    return 0;
+  }
+};
+/**
+ * The bridge updates itself into data\jarvis-peer-bridge.next.mjs; the copy in
+ * Jarvis's checkout on this PC can be months older. Starting the checkout's
+ * copy at boot ran bridge 2 (its keeper predates the self-update) until it was
+ * replaced: the newer of the two is started, so the keeper is the newer one too.
+ */
+function newestBridge() {
+  const copies = [path.join(DATA, 'jarvis-peer-bridge.next.mjs'), path.join(JARVIS_DIR, 'scripts', 'jarvis-peer-bridge.mjs')]
+    .map((file) => ({ file, version: fs.existsSync(file) ? bridgeVersion(file) : 0 }))
+    .filter((c) => c.version > 0)
+    .sort((a, b) => b.version - a.version);
+  return copies[0] ?? null;
+}
+
+let bridgeStartedAt = 0;
+function startBridge() {
+  const copy = newestBridge();
+  if (!copy) throw new Error('No bridge script on this PC.');
+  if (!bridgeConfigured()) throw new Error('The bridge is not set up (no AGENT_BUILDER_AGENT_KEY in .env).');
+  rotateLog(BRIDGE_LOG, 5 * 1024 * 1024, `${BRIDGE_LOG}.old`); // as the launcher's Limit-Log names it
+  try {
+    fs.appendFileSync(BRIDGE_LOG, `\n==== started by the Host Manager ${new Date().toISOString()} (bridge ${copy.version}) ====\n`);
+  } catch {
+    /* best effort */
+  }
+  bridgeStartedAt = now();
+  // From the builder's folder: the bridge reads its .env and keeps its data there.
+  return launch(process.execPath, [copy.file, '--supervise'], REPO, {}, BRIDGE_LOG);
+}
 
 /* ─── the PC itself ─── */
 
@@ -426,7 +550,7 @@ const busy = new Map(); // id -> action in progress
 let checking = null;
 
 // Worth telling you about when it goes down by itself (the image engine comes and goes on purpose).
-const WATCHED = new Set(['agent-builder', 'model-server', 'jarvis', 'savestate']);
+const WATCHED = new Set(['agent-builder', 'model-server', 'jarvis', 'savestate', 'jarvis-bridge']);
 
 async function check() {
   if (checking) return checking;
@@ -478,6 +602,21 @@ async function keepBuilderUp() {
   if (now() - builder.since < 3 * 60_000) return;
   record({ type: 'host.autostart', service: 'agent-builder', severity: 'notice', title: `Agent Builder was down for 3 minutes on ${MACHINE}; starting it` });
   await act('agent-builder', 'start', 'Host Manager').catch(() => undefined);
+}
+
+/**
+ * Jarvis's bridge runs on its own: stopping Agent Builder no longer takes it
+ * away, and after a reboot it is the Host Manager (started at logon) that
+ * brings it back, from the newest copy. Not when it was stopped on purpose.
+ */
+async function keepBridgeUp() {
+  const bridge = snapshot.services.find((s) => s.id === 'jarvis-bridge');
+  if (!bridge || bridge.state !== 'down' || bridge.held || busy.has('jarvis-bridge')) return;
+  if (!newestBridge() || !bridgeConfigured()) return;
+  // Down for a minute (the launcher may be starting it), and not again within two minutes of the last try.
+  if (now() - bridge.since < 60_000 || now() - bridgeStartedAt < 2 * 60_000) return;
+  record({ type: 'host.autostart', service: 'jarvis-bridge', severity: 'notice', title: `Jarvis bridge was not running on ${MACHINE}; starting it` });
+  await act('jarvis-bridge', 'start', 'Host Manager').catch((error) => console.error('[host-manager] bridge start failed:', error.message));
 }
 
 async function act(id, action, by = 'someone') {
@@ -562,34 +701,65 @@ async function handle(req, res) {
   return send(res, 404, { error: 'Not found' });
 }
 
+const servers = new Map(); // address -> http.Server
 function listen(host) {
   const server = http.createServer((req, res) => {
     handle(req, res).catch((error) => send(res, 500, { error: error instanceof Error ? error.message : 'Failed' }));
   });
+  servers.set(host, server);
   server.on('error', (error) => {
     if (error.code === 'EADDRINUSE' && host === '127.0.0.1') {
       console.log(`[host-manager] already running on ${PORT}`);
       process.exit(0);
     }
-    console.error(`[host-manager] could not listen on ${host}:${PORT}:`, error.message);
+    // Not this address after all (not up yet, or gone): forget it, so the next round tries again.
+    if (servers.get(host) === server) servers.delete(host);
+    const said = `${host}: ${error.message}`;
+    if (said !== lastListenError) console.error(`[host-manager] could not listen on ${host}:${PORT}:`, error.message);
+    lastListenError = said;
   });
-  server.listen(PORT, host, () => console.log(`[host-manager] http://${host}:${PORT}`));
+  server.listen(PORT, host, () => {
+    lastListenError = '';
+    console.log(`[host-manager] http://${host}:${PORT}`);
+  });
+}
+let lastListenError = '';
+
+// This PC's Tailscale address (100.64.0.0/10), so Jarvis on the laptop can reach it — never the LAN or the internet.
+const tailscaleAddress = () =>
+  Object.values(os.networkInterfaces())
+    .flat()
+    .find((a) => a && a.family === 'IPv4' && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address))?.address ?? null;
+
+/**
+ * Checked every 30 s, not once at start: after a reboot that beat the network,
+ * the Host Manager listened on 127.0.0.1 only until it was restarted, and Jarvis
+ * had to go through the Jarvis app on this PC. A new address is taken up, a
+ * vanished one let go.
+ */
+function bindTailscale() {
+  const want = tailscaleAddress();
+  for (const [host, server] of servers) {
+    if (host === '127.0.0.1' || host === want) continue;
+    servers.delete(host);
+    server.close();
+    console.log(`[host-manager] ${host} is gone; no longer listening there`);
+  }
+  if (want && !servers.has(want)) listen(want);
 }
 
 process.on('uncaughtException', (e) => console.error('[host-manager] survived:', e));
 process.on('unhandledRejection', (e) => console.error('[host-manager] survived:', e));
 
 listen('127.0.0.1');
-// This PC's Tailscale address too, so Jarvis on the laptop can reach it (never the LAN or the internet).
-const tailscale = Object.values(os.networkInterfaces())
-  .flat()
-  .find((a) => a && a.family === 'IPv4' && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address));
-if (tailscale) listen(tailscale.address);
+bindTailscale();
+setInterval(bindTailscale, 30_000).unref();
 
 record({ type: 'host.manager', severity: 'quiet', title: `Host Manager started on ${MACHINE}` });
 const loop = async () => {
   await check().catch((e) => console.error('[host-manager] check failed:', e));
   await keepBuilderUp().catch(() => undefined);
+  await keepBridgeUp().catch(() => undefined);
   setTimeout(loop, 15_000);
 };
 void loop();
