@@ -59,15 +59,24 @@ function Start-OllamaLogged($exe) {
     $item = Get-Item $log -ErrorAction SilentlyContinue
     if ($item -and $item.Length -gt 5MB) { Move-Item $log (Join-Path $logDir "server-1.log") -Force -ErrorAction SilentlyContinue }
     Add-Content -Path $log -Value ("`n==== ollama serve started by the launcher {0} ====" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss")) -Encoding ascii -ErrorAction SilentlyContinue
-    $wrapper = Start-Process -FilePath "cmd.exe" -ArgumentList "/s /c `"`"$exe`" serve >> `"$log`" 2>&1`"" -WindowStyle Hidden -PassThru
-    # The launcher stops what it started by process id: hand back Ollama's own id, not cmd's.
-    for ($i = 0; $i -lt 20; $i++) {
-        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($wrapper.Id)" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "ollama*" } | Select-Object -First 1
-        if ($child) { return $child.ProcessId }
-        Start-Sleep -Milliseconds 250
+    try {
+        $wrapper = Start-Process -FilePath "cmd.exe" -ArgumentList "/s /c `"`"$exe`" serve >> `"$log`" 2>&1`"" -WindowStyle Hidden -PassThru
+        # The launcher stops what it started by process id: hand back Ollama's own id, not cmd's.
+        for ($i = 0; $i -lt 20; $i++) {
+            $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($wrapper.Id)" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like "ollama*" } | Select-Object -First 1
+            if ($child) { return $child.ProcessId }
+            if ($wrapper.HasExited) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $wrapper.HasExited) { return $wrapper.Id }
+        Write-LauncherLog "Model server could not start with its log (cmd exited); starting it the old way"
+    } catch {
+        Write-LauncherLog "Model server could not start with its log ($($_.Exception.Message)); starting it the old way"
     }
-    return $wrapper.Id
+    # The fallback is the launcher's old start: no log, but the model server runs.
+    $process = Start-Process -FilePath $exe -ArgumentList "serve" -WindowStyle Hidden -PassThru
+    return $process.Id
 }
 
 # First, so a start that goes wrong later still shows it happened.
